@@ -1,0 +1,6 @@
+.env
+.streamlit/secrets.toml
+data/
+*.db
+trade_history*.csv
+__pycache__/
