@@ -1,0 +1,13 @@
+streamlit>=1.38
+pandas
+numpy
+pytz
+yfinance>=0.2.40
+curl_cffi
+plotly
+streamlit-autorefresh
+kiteconnect
+sqlalchemy
+joblib
+requests
+anthropic
