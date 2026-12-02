@@ -25,6 +25,7 @@ pytz = _ensure_package("pytz")
 yf = _ensure_package("yfinance")
 _ensure_package("plotly")
 
+import html
 import streamlit as st
 from plotly.subplots import make_subplots
 import plotly.graph_objects as go
@@ -177,7 +178,6 @@ if not KITE_API_KEY or not KITE_API_SECRET:
 class AppConfig:
     database_url: str = 'sqlite:///trading_journal.db'
     risk_tolerance: str = 'MODERATE'
-    max_daily_loss: float = 50000.0
     enable_ml: bool = True
     kite_api_key: str = KITE_API_KEY
     kite_api_secret: str = KITE_API_SECRET
@@ -217,6 +217,27 @@ BREAKEVEN_LOCK_R = 0.1
 TRAIL_START_R = 1.5             # once price has moved 1.5R in favour, trail the stop TRAIL_DISTANCE_R behind the best price
 TRAIL_DISTANCE_R = 1.0
 MAX_HOLD_MINUTES = 120          # time stop: close at the market if still open after this long
+SQUARE_OFF_TIME = dt_time(15, 10)   # all intraday paper positions are closed at this time
+
+
+def _setting_number(name, default):
+    """Optional override from Streamlit secrets / environment; falls back to the default."""
+    try:
+        v = float(_get_secret(name) or default)
+        return v if v > 0 else default
+    except Exception:
+        return default
+
+
+# --- Risk (1R = rupees lost if the ORIGINAL stop is hit, before charges). Both can be changed in the sidebar. ---
+RISK_PER_TRADE = _setting_number("RISK_PER_TRADE", 1000.0)
+DAILY_LOSS_LIMIT = _setting_number("DAILY_LOSS_LIMIT", 10000.0)   # today's net loss (after charges) that stops new entries
+MIN_SIZE_FRACTION = 0.5         # skip a trade if the position/exposure limits leave less than this share of the planned size
+
+# --- Signal freshness ---
+MAX_SIGNAL_DRIFT_R = 0.5        # reject if price already moved this far (in R) from the signal candle's close
+MAX_ENTRY_DRIFT_R = 0.25        # reject if price moved this far (in R) between the scan and the entry
+MAX_CANDLE_AGE_MIN = 30         # during market hours, ignore a stock whose last closed 15m candle is older than this
 
 # --- RSI extremes (logged during every scan) ---
 RSI_OVERSOLD_LEVEL = 30
@@ -422,339 +443,29 @@ HIGH_ACCURACY_STRATEGIES = {
     "MACD_Trend": {"name": "MACD Trend Momentum", "weight": 3, "type": "BOTH"}
 }
 
-# FIXED CSS with Light Yellowish Background and Better Tabs
+# Card styles used by the tabs. Each sets its own background AND text colour, so they read in dark or light theme.
 st.markdown("""
 <style>
-    /* Light Yellowish Background */
-    .stApp {
-        background: linear-gradient(135deg, #fff9e6 0%, #fff0d6 100%);
+    .block-container { padding-top: 3rem; }
+    .stTabs [data-baseweb="tab"] { font-weight: 600; }
+    .metric-card, .auto-exec-active, .auto-exec-inactive, .alert-success, .alert-warning, .alert-danger,
+    .midcap-signal, .dependencies-warning, .trade-buy, .trade-sell {
+        background: #10141b; color: #e6e9ee; border: 1px solid #28303d; border-left: 4px solid #6aabf1;
+        padding: 10px 14px; border-radius: 6px; margin: 6px 0;
     }
-    
-    /* Main container background */
-    .main .block-container {
-        background-color: transparent;
-        padding-top: 2rem;
+    .alert-success, .auto-exec-active, .trade-buy { border-left-color: #0aac23; }
+    .alert-warning, .dependencies-warning { border-left-color: #fbb315; }
+    .alert-danger, .trade-sell { border-left-color: #dc3c3d; }
+    .high-accuracy-card, .high-quality-signal, .medium-quality-signal, .low-quality-signal {
+        background: #10141b; color: #e6e9ee; border: 1px solid #28303d; border-left: 4px solid #0aac23;
+        padding: 10px 14px; border-radius: 6px; margin: 6px 0;
     }
-    
-    /* Enhanced Tabs with Multiple Colors */
-    .stTabs [data-baseweb="tab-list"] {
-        gap: 4px;
-        background: linear-gradient(135deg, #e6f2ff 0%, #ffe6e6 50%, #e6ffe6 100%);
-        padding: 8px;
-        border-radius: 12px;
-        margin-bottom: 1rem;
-    }
-    
-    .stTabs [data-baseweb="tab"] {
-        height: 60px;
-        white-space: pre-wrap;
-        background-color: #ffffff;
-        border-radius: 8px;
-        gap: 8px;
-        padding: 12px 20px;
-        font-weight: 600;
-        font-size: 14px;
-        color: #1e3a8a;
-        border: 2px solid transparent;
-        transition: all 0.3s ease;
-        box-shadow: 0 2px 4px rgba(0,0,0,0.1);
-    }
-    
-    .stTabs [aria-selected="true"] {
-        background: linear-gradient(135deg, #1e3a8a 0%, #3730a3 100%);
-        color: white;
-        border: 2px solid #2563eb;
-        box-shadow: 0 4px 8px rgba(30, 58, 138, 0.3);
-        transform: translateY(-2px);
-    }
-    
-    .stTabs [data-baseweb="tab"]:hover {
-        background: linear-gradient(135deg, #dbeafe 0%, #e0f2fe 100%);
-        border: 2px solid #93c5fd;
-        transform: translateY(-1px);
-    }
-    
-    /* FIXED Market Mood Gauge Styles - Circular */
-    .gauge-container {
-        background: white;
-        border-radius: 50%;
-        padding: 25px;
-        margin: 10px auto;
-        border: 4px solid #e0f2fe;
-        box-shadow: 0 8px 25px rgba(0,0,0,0.15);
-        width: 200px;
-        height: 200px;
-        display: flex;
-        flex-direction: column;
-        align-items: center;
-        justify-content: center;
-        text-align: center;
-        position: relative;
-    }
-    
-    .gauge-title {
-        font-size: 14px;
-        font-weight: bold;
-        margin-bottom: 8px;
-        color: #1e3a8a;
-    }
-    
-    .gauge-value {
-        font-size: 16px;
-        font-weight: bold;
-        margin: 3px 0;
-    }
-    
-    .gauge-sentiment {
-        font-size: 12px;
-        font-weight: bold;
-        margin-top: 6px;
-        padding: 3px 10px;
-        border-radius: 15px;
-    }
-    
-    .bullish { 
-        color: #059669;
-        background-color: #d1fae5;
-    }
-    
-    .bearish { 
-        color: #dc2626;
-        background-color: #fee2e2;
-    }
-    
-    .neutral { 
-        color: #d97706;
-        background-color: #fef3c7;
-    }
-    
-    /* Circular Progress Bar */
-    .gauge-progress {
-        width: 100px;
-        height: 100px;
-        border-radius: 50%;
-        background: conic-gradient(#059669 0% var(--progress), #e5e7eb var(--progress) 100%);
-        display: flex;
-        align-items: center;
-        justify-content: center;
-        margin: 8px 0;
-        position: relative;
-    }
-    
-    .gauge-progress-inner {
-        width: 70px;
-        height: 70px;
-        border-radius: 50%;
-        background: white;
-        display: flex;
-        align-items: center;
-        justify-content: center;
-        font-weight: bold;
-        font-size: 14px;
-    }
-    
-    /* RSI Scanner Styles */
-    .rsi-oversold { 
-        background: linear-gradient(135deg, #d1fae5 0%, #a7f3d0 100%);
-        border-left: 4px solid #059669;
-    }
-    
-    .rsi-overbought { 
-        background: linear-gradient(135deg, #fee2e2 0%, #fecaca 100%);
-        border-left: 4px solid #dc2626;
-    }
-    
-    /* Market Profile Styles */
-    .bullish-signal { 
-        background: linear-gradient(135deg, #d1fae5 0%, #a7f3d0 100%);
-        border-left: 4px solid #059669;
-        border-radius: 8px;
-    }
-    
-    .bearish-signal { 
-        background: linear-gradient(135deg, #fee2e2 0%, #fecaca 100%);
-        border-left: 4px solid #dc2626;
-        border-radius: 8px;
-    }
-    
-    /* Card Styling */
-    .metric-card {
-        background: white;
-        padding: 15px;
-        border-radius: 10px;
-        border-left: 4px solid #1e3a8a;
-        box-shadow: 0 2px 8px rgba(0,0,0,0.1);
-    }
-    
-    /* High Accuracy Strategy Cards */
-    .high-accuracy-card {
-        background: linear-gradient(135deg, #1e3a8a 0%, #3730a3 100%);
-        color: white;
-        padding: 15px;
-        border-radius: 10px;
-        border-left: 4px solid #f59e0b;
-        box-shadow: 0 4px 12px rgba(30, 58, 138, 0.3);
-    }
-    
-    /* Auto-refresh counter */
-    .refresh-counter {
-        background: #1e3a8a;
-        color: white;
-        padding: 4px 8px;
-        border-radius: 12px;
-        font-size: 12px;
-        margin-left: 8px;
-    }
-    
-    /* Trade History PnL Styling */
-    .profit-positive {
-        color: #059669;
-        font-weight: bold;
-        background-color: #d1fae5;
-        padding: 2px 6px;
-        border-radius: 4px;
-    }
-    
-    .profit-negative {
-        color: #dc2626;
-        font-weight: bold;
-        background-color: #fee2e2;
-        padding: 2px 6px;
-        border-radius: 4px;
-    }
-    
-    .trade-buy {
-        background: linear-gradient(135deg, #d1fae5 0%, #a7f3d0 100%);
-        border-left: 4px solid #059669;
-    }
-    
-    .trade-sell {
-        background: linear-gradient(135deg, #fee2e2 0%, #fecaca 100%);
-        border-left: 4px solid #dc2626;
-    }
-    
-    /* Alert Styles */
-    .alert-success {
-        background: linear-gradient(135deg, #d1fae5 0%, #a7f3d0 100%);
-        border-left: 4px solid #059669;
-        padding: 12px;
-        border-radius: 8px;
-        margin: 8px 0;
-    }
-    
-    .alert-warning {
-        background: linear-gradient(135deg, #fef3c7 0%, #fde68a 100%);
-        border-left: 4px solid #d97706;
-        padding: 12px;
-        border-radius: 8px;
-        margin: 8px 0;
-    }
-    
-    .alert-danger {
-        background: linear-gradient(135deg, #fee2e2 0%, #fecaca 100%);
-        border-left: 4px solid #dc2626;
-        padding: 12px;
-        border-radius: 8px;
-        margin: 8px 0;
-    }
-    
-    /* Midcap Specific Styles */
-    .midcap-signal {
-        background: linear-gradient(135deg, #e0f2fe 0%, #bae6fd 100%);
-        border-left: 4px solid #0369a1;
-        border-radius: 8px;
-        padding: 10px;
-        margin: 5px 0;
-    }
-    
-    /* Dependencies Warning Styling */
-    .dependencies-warning {
-        background: linear-gradient(135deg, #fef3c7 0%, #fde68a 100%);
-        border-left: 4px solid #d97706;
-        padding: 15px;
-        border-radius: 10px;
-        margin: 10px 0;
-        border: 1px solid #f59e0b;
-    }
-    
-    .dependencies-warning h4 {
-        color: #92400e;
-        margin-bottom: 10px;
-    }
-    
-    .dependencies-warning ul {
-        color: #92400e;
-        margin-left: 20px;
-    }
-    
-    .dependencies-warning code {
-        background: #fef3c7;
-        padding: 2px 6px;
-        border-radius: 4px;
-        color: #92400e;
-    }
-    
-    /* System Status Styles */
-    .status-good {
-        color: #059669;
-        font-weight: bold;
-    }
-    
-    .status-warning {
-        color: #d97706;
-        font-weight: bold;
-    }
-    
-    .status-error {
-        color: #dc2626;
-        font-weight: bold;
-    }
-    
-    /* Auto-execution Status */
-    .auto-exec-active {
-        background: linear-gradient(135deg, #d1fae5 0%, #a7f3d0 100%);
-        padding: 10px;
-        border-radius: 8px;
-        border-left: 4px solid #059669;
-    }
-    
-    .auto-exec-inactive {
-        background: linear-gradient(135deg, #f3f4f6 0%, #e5e7eb 100%);
-        padding: 10px;
-        border-radius: 8px;
-        border-left: 4px solid #6b7280;
-    }
-    
-    /* Signal Quality Styles */
-    .high-quality-signal {
-        background: linear-gradient(135deg, #10b981 0%, #059669 100%);
-        color: white;
-        padding: 12px;
-        border-radius: 8px;
-        margin: 8px 0;
-        border-left: 4px solid #047857;
-    }
-    
-    .medium-quality-signal {
-        background: linear-gradient(135deg, #f59e0b 0%, #d97706 100%);
-        color: white;
-        padding: 12px;
-        border-radius: 8px;
-        margin: 8px 0;
-        border-left: 4px solid #b45309;
-    }
-    
-    .low-quality-signal {
-        background: linear-gradient(135deg, #ef4444 0%, #dc2626 100%);
-        color: white;
-        padding: 12px;
-        border-radius: 8px;
-        margin: 8px 0;
-        border-left: 4px solid #b91c1c;
-    }
+    .medium-quality-signal { border-left-color: #fbb315; }
+    .low-quality-signal { border-left-color: #dc3c3d; }
+    .profit-positive { color: #0aac23; font-weight: bold; }
+    .profit-negative { color: #dc3c3d; font-weight: bold; }
 </style>
 """, unsafe_allow_html=True)
-
 # System Status Check
 def check_system_status():
     """Check system dependencies and return status"""
@@ -836,7 +547,8 @@ class KiteConnectManager:
         if not (self.is_authenticated and self.kite is not None):
             return None        # not logged in: not an error, nothing to count
         try:
-            return self._ensure_instruments().get(symbol.replace(".NS", ""))
+            name = "INDIA VIX" if symbol == "^INDIAVIX" else symbol.replace(".NS", "")
+            return self._ensure_instruments().get(name)
         except Exception as e:
             self._handle_error(e)
             return None
@@ -1176,18 +888,12 @@ def is_peak_market_hours():
 
 # NEW: Advanced Risk Management System
 class AdvancedRiskManager:
-    def __init__(self, max_daily_loss=50000):
-        self.max_daily_loss = max_daily_loss
-        self.daily_pnl = 0.0
+    """Sizing helpers. The daily loss limit and position limits are enforced by the trader
+    (MultiStrategyIntradayTrader.loss_limit_reason / entry_limit_reason / max_quantity)."""
+
+    def __init__(self):
         self.position_sizing_enabled = True
-        self.last_reset_date = datetime.now().date()
-    
-    def reset_daily_metrics(self):
-        current_date = datetime.now().date()
-        if current_date != self.last_reset_date:
-            self.daily_pnl = 0.0
-            self.last_reset_date = current_date
-    
+
     def calculate_kelly_position_size(self, win_probability, win_loss_ratio, available_capital, price, atr):
         """Calculate position size using Kelly Criterion"""
         try:
@@ -1270,83 +976,12 @@ class AdvancedRiskManager:
             except Exception:
                 return 0
     
-    def check_trade_viability(self, symbol, action, quantity, price, current_positions):
-        """
-        Automatically adjust position size to stay within risk limits.
-        Prevents trade rejection by scaling down quantity safely.
-        """
-
-        # Reset daily metrics
-        self.reset_daily_metrics()
-
-        # Price check
-        if price is None or price <= 0:
-            return False, "Invalid price"
-
-        # Estimated portfolio value
-        current_portfolio_value = sum([
-            pos.get("quantity", 0) * pos.get("entry_price", 0)
-            for pos in current_positions.values()
-            if pos.get("entry_price", 0) > 0
-        ])
-
-        # If nothing in portfolio, approximate
-        if current_portfolio_value <= 0:
-            current_portfolio_value = price * max(quantity, 1)
-
-        requested_value = quantity * price
-
-        # Concentration limit: 20%
-        MAX_CONCENTRATION = 0.20
-        max_allowed_value = max(current_portfolio_value * MAX_CONCENTRATION, 1)
-
-        # Auto-scale if violating concentration limit
-        if requested_value > max_allowed_value:
-            adjusted_qty = int(max_allowed_value // price)
-            if adjusted_qty < 1:
-                adjusted_qty = 1
-
-            try:
-                if st.session_state.get("debug", False):
-                    st.warning(
-                        f"{symbol}: Auto-adjusted {quantity} → {adjusted_qty} due to concentration limit."
-                    )
-            except:
-                pass
-
-            quantity = adjusted_qty
-            requested_value = quantity * price
-
-        # Absolute hard cap: 50%
-        HARD_CAP = 0.50
-        hard_cap_value = current_portfolio_value * HARD_CAP
-
-        if requested_value > hard_cap_value:
-            adjusted_qty = int(hard_cap_value // price)
-            adjusted_qty = max(1, adjusted_qty)
-
-            try:
-                if st.session_state.get("debug", False):
-                    st.warning(
-                        f"{symbol}: Further auto-scaling → {adjusted_qty} due to hard cap safety."
-                    )
-            except:
-                pass
-
-            quantity = adjusted_qty
-
-        # Daily loss stop
-        if self.daily_pnl < -self.max_daily_loss:
-            return False, "Daily loss limit exceeded"
-
-        return True, f"Trade viable (final adjusted quantity: {quantity})"
-
 # NEW: Enhanced Signal Filtering System with ADX Trend Check
 class SignalQualityFilter:
     """Enhanced signal filtering to improve trade quality"""
     
     @staticmethod
-    def filter_high_quality_signals(signals, data_manager, require_adx=True, diag=None):
+    def filter_high_quality_signals(signals, data_manager, require_adx=True, diag=None, rejected=None):
         """Strategy-aware quality filter.
         - Trend strategies must be aligned with the EMA stack / ADX.
         - Mean-reversion strategies (RSI/Bollinger/reversal) are judged on their own terms; the old filter
@@ -1358,21 +993,22 @@ class SignalQualityFilter:
         def reject(reason):
             if diag is not None:
                 diag[reason] += 1
+            if rejected is not None:
+                rejected.append((signal, reason))
 
         for signal in signals:
             symbol = signal["symbol"]
             is_reversion = signal.get("strategy") in REVERSION_STRATEGIES
 
             try:
-                data = data_manager.get_stock_data(symbol, "15m")
+                data = data_manager.get_signal_data(symbol)
                 if data is None or len(data) < 30:
                     reject("not enough data"); continue
 
-                # 1. Volume: use the better of the last two bars (the latest bar is usually still forming
-                #    and under-reports volume).
+                # 1. Volume of the last CLOSED candle against its 20-candle average
                 vol_s = data["Volume"]
                 avg_volume = vol_s.rolling(20).mean().iloc[-1] if len(data) >= 20 else vol_s.iloc[-1]
-                last_vol = max(vol_s.iloc[-1], vol_s.iloc[-2]) if len(vol_s) >= 2 else vol_s.iloc[-1]
+                last_vol = vol_s.iloc[-1]
                 volume_ratio = last_vol / avg_volume if avg_volume > 0 else 1
                 min_vol = 1.0 if is_reversion else 1.2
                 if volume_ratio < min_vol:
@@ -1730,11 +1366,19 @@ class TradeDatabase:
     COLS = ["trade_id", "symbol", "action", "quantity", "entry_price", "exit_price", "stop_loss", "target",
             "pnl", "entry_time", "exit_time", "strategy", "auto_trade", "status", "exit_reason",
             "confidence", "win_probability", "quality_score", "risk_reward", "signal_score", "rsi",
-            "volume_ratio", "data_source", "universe", "trade_date"]
+            "volume_ratio", "data_source", "universe", "trade_date",
+            "initial_stop", "charges", "rel_strength", "prev_day_zone", "tod_volume", "cost_risk_pct",
+            "india_vix", "signal_candle"]
     EXTRA_COLS = {"exit_reason": "TEXT", "confidence": "DOUBLE PRECISION", "win_probability": "DOUBLE PRECISION",
                   "quality_score": "DOUBLE PRECISION", "risk_reward": "DOUBLE PRECISION", "signal_score": "DOUBLE PRECISION",
                   "rsi": "DOUBLE PRECISION", "volume_ratio": "DOUBLE PRECISION", "data_source": "TEXT",
-                  "universe": "TEXT", "trade_date": "TEXT"}
+                  "universe": "TEXT", "trade_date": "TEXT", "initial_stop": "DOUBLE PRECISION",
+                  "charges": "DOUBLE PRECISION", "rel_strength": "DOUBLE PRECISION", "prev_day_zone": "TEXT",
+                  "tod_volume": "DOUBLE PRECISION", "cost_risk_pct": "DOUBLE PRECISION",
+                  "india_vix": "DOUBLE PRECISION", "signal_candle": "TEXT"}
+    SIGNAL_COLS = ["trade_date", "symbol", "strategy", "action", "status", "reason", "slot", "detail", "first_time",
+                   "last_time", "seen_count", "entry", "stop_loss", "target", "quality_score", "rel_strength",
+                   "prev_day_zone", "tod_volume", "cost_risk_pct", "india_vix"]
     RSI_COLS = ["trade_date", "symbol", "signal", "first_time", "first_price", "first_rsi", "extreme_rsi",
                 "last_time", "last_price", "last_rsi", "seen_count", "volume_ratio", "day_change_pct"]
 
@@ -1793,6 +1437,15 @@ class TradeDatabase:
                         last_rsi DOUBLE PRECISION, seen_count INTEGER, volume_ratio DOUBLE PRECISION,
                         day_change_pct DOUBLE PRECISION,
                         PRIMARY KEY (trade_date, symbol, signal)
+                    )"""))
+                conn.execute(text("""
+                    CREATE TABLE IF NOT EXISTS signal_log (
+                        trade_date TEXT, symbol TEXT, strategy TEXT, action TEXT, status TEXT, reason TEXT,
+                        slot TEXT, detail TEXT, first_time TEXT, last_time TEXT, seen_count INTEGER,
+                        entry DOUBLE PRECISION, stop_loss DOUBLE PRECISION, target DOUBLE PRECISION,
+                        quality_score DOUBLE PRECISION, rel_strength DOUBLE PRECISION, prev_day_zone TEXT,
+                        tod_volume DOUBLE PRECISION, cost_risk_pct DOUBLE PRECISION, india_vix DOUBLE PRECISION,
+                        PRIMARY KEY (trade_date, symbol, strategy, action, status, reason, slot)
                     )"""))
             logger.info("Database tables ready")
         except Exception as e:
@@ -1880,6 +1533,48 @@ class TradeDatabase:
             self.last_error = str(e)
             return pd.DataFrame(columns=self.COLS)
 
+    # ------------------------------------------------------------------ signal log (traded and rejected signals)
+    def log_signals(self, rows):
+        """Rejections: one row per day/stock/strategy/side/reason; repeats update the time, prices and counter.
+        Every entry (TRADED) keeps its own row (`slot` = its time)."""
+        if not self.connected or not rows:
+            return False
+        try:
+            keys = ("trade_date", "symbol", "strategy", "action", "status", "reason", "slot")
+            keep = ("first_time", "seen_count") + keys
+            with self.engine.begin() as conn:
+                for d in rows:
+                    row = {c: self._norm(d.get(c)) for c in self.SIGNAL_COLS}
+                    row["strategy"] = row["strategy"] or "Manual"
+                    row["seen_count"] = 1
+                    row["slot"] = row["first_time"] if row["status"] == "TRADED" else ""
+                    sets = ", ".join(f"{c} = :{c}" for c in self.SIGNAL_COLS if c not in keep)
+                    where = " AND ".join(f"{c} = :{c}" for c in keys)
+                    res = conn.execute(text(f"UPDATE signal_log SET {sets}, seen_count = seen_count + 1 WHERE {where}"), row)
+                    if res.rowcount == 0:
+                        conn.execute(text("INSERT INTO signal_log (" + ", ".join(self.SIGNAL_COLS) + ") VALUES (" +
+                                          ", ".join(f":{c}" for c in self.SIGNAL_COLS) + ")"), row)
+            return True
+        except Exception as e:
+            logger.error(f"Error saving signal log: {e}")
+            self.last_error = str(e)
+            return False
+
+    def load_signals(self, trade_date=None):
+        if not self.connected:
+            return pd.DataFrame(columns=self.SIGNAL_COLS)
+        try:
+            q, params = "SELECT * FROM signal_log", {}
+            if trade_date:
+                q += " WHERE trade_date = :d"
+                params["d"] = str(trade_date)
+            with self.engine.connect() as conn:
+                return pd.read_sql(text(q + " ORDER BY last_time DESC"), conn, params=params)
+        except Exception as e:
+            logger.error(f"Error loading signal log: {e}")
+            self.last_error = str(e)
+            return pd.DataFrame(columns=self.SIGNAL_COLS)
+
     # ------------------------------------------------------------------ RSI extremes (one row per day/symbol/side)
     def log_rsi_extreme(self, d):
         """Record a stock seen at an RSI extreme. First sighting keeps time/price/RSI; later sightings update the
@@ -1950,10 +1645,232 @@ def in_trading_window():
 def should_auto_close():
     n = now_indian()
     try:
-        auto_close_time = IND_TZ.localize(datetime.combine(n.date(), dt_time(15, 10)))
+        auto_close_time = IND_TZ.localize(datetime.combine(n.date(), SQUARE_OFF_TIME))
         return n >= auto_close_time
     except Exception:
         return False
+
+
+# ============================================================================
+# Shared trade maths: used by the live paper trader, the backtest and the dashboard
+# ============================================================================
+def estimate_charges(action, qty, entry, exit_price):
+    """Estimated Zerodha NSE intraday-equity charges for one round trip (rates checked Nov 2026)."""
+    buy = qty * (entry if action == "BUY" else exit_price)
+    sell = qty * (exit_price if action == "BUY" else entry)
+    brokerage = min(20.0, buy * 0.0003) + min(20.0, sell * 0.0003)
+    exchange = (buy + sell) * 0.0000307
+    sebi = (buy + sell) * 0.000001
+    stt = sell * 0.00025
+    stamp = buy * 0.00003
+    gst = 0.18 * (brokerage + exchange + sebi)
+    return brokerage + exchange + sebi + stt + stamp + gst
+
+
+def _num(v):
+    """float or None (NaN, blank and junk become None)."""
+    try:
+        f = float(v)
+        return f if f == f else None
+    except Exception:
+        return None
+
+
+def initial_risk_per_share(trade):
+    """Distance from entry to the ORIGINAL stop. Trades saved by older versions did not store it, and their
+    stop_loss may have been moved to breakeven, so it is rebuilt from the target (target = LIVE_RR x risk)."""
+    entry = _num(trade.get("entry_price")) or 0.0
+    first = _num(trade.get("initial_stop"))
+    if first:
+        return abs(entry - first)
+    target = _num(trade.get("target"))
+    if target:
+        return abs(target - entry) / LIVE_RR
+    stop = _num(trade.get("stop_loss"))
+    return abs(entry - stop) if stop else 0.0
+
+
+def trade_economics(trade, exit_price=None):
+    """Gross, charges, net and result in R for one trade (at its exit price, or at `exit_price`)."""
+    qty = int(_num(trade.get("quantity")) or 0)
+    entry = _num(trade.get("entry_price")) or 0.0
+    price = _num(exit_price if exit_price is not None else trade.get("exit_price")) or entry
+    action = trade.get("action")
+    gross = (price - entry) * qty if action == "BUY" else (entry - price) * qty
+    cost = estimate_charges(action, qty, entry, price) if qty else 0.0
+    risk = initial_risk_per_share(trade) * qty
+    net = gross - cost
+    return {"gross": gross, "charges": cost, "net": net, "risk": risk, "r": net / risk if risk > 0 else None}
+
+
+INTERVAL_MINUTES = {"1m": 1, "5m": 5, "15m": 15, "30m": 30, "1h": 60}
+
+
+def _ist_index(index):
+    idx = pd.DatetimeIndex(index)
+    return idx.tz_localize(IND_TZ) if idx.tz is None else idx.tz_convert(IND_TZ)
+
+
+def candle_end_times(index, interval):
+    """When each candle (stamped with its start time) is complete; never later than that day's 15:30 close."""
+    starts = _ist_index(index)
+    ends = starts + pd.Timedelta(minutes=INTERVAL_MINUTES.get(interval, 15))
+    session_close = starts.normalize() + pd.Timedelta(hours=15, minutes=30)
+    return ends.where(ends <= session_close, session_close)
+
+
+def closed_candles(df, interval="15m", now=None):
+    """Drop the candle that is still forming."""
+    if df is None or len(df) == 0:
+        return df
+    out = df[candle_end_times(df.index, interval) <= pd.Timestamp(now or now_indian())]
+    out.attrs = dict(df.attrs)
+    return out
+
+
+def align_htf_trend(index_15m, htf_index, htf_trend):
+    """Give every 15m candle the 1h trend that was already known when that candle closed (no look-ahead)."""
+    def naive(i):
+        return i.tz_localize(None).astype("datetime64[ns]")
+    left = pd.DataFrame({"t": naive(candle_end_times(index_15m, "15m")), "pos": np.arange(len(index_15m))})
+    right = pd.DataFrame({"t": naive(candle_end_times(htf_index, "1h")), "trend": np.asarray(htf_trend)})
+    merged = pd.merge_asof(left.sort_values("t"), right.sort_values("t"), on="t", direction="backward")
+    return merged.sort_values("pos")["trend"].fillna(0).astype(int).to_numpy()
+
+
+def flatten_yf_columns(df):
+    """yfinance returns (field, ticker) column pairs; keep the field name."""
+    if df is None or not isinstance(df.columns, pd.MultiIndex):
+        return df
+    for level in range(df.columns.nlevels):
+        names = [str(x) for x in df.columns.get_level_values(level)]
+        if any(n.lower() == "close" for n in names):
+            df = df.copy()
+            df.columns = names
+            return df.loc[:, ~df.columns.duplicated()]
+    return df
+
+
+def breakeven_stop(action, entry, risk_per_share, qty):
+    """Stop level used once a trade is +BREAKEVEN_AT_R in profit: at least BREAKEVEN_LOCK_R beyond entry, and far
+    enough beyond entry to pay the round-trip charges (a price gap through the stop can still lose money)."""
+    cost = estimate_charges(action, qty, entry, entry) / qty if qty else 0.0
+    lock = max(BREAKEVEN_LOCK_R * risk_per_share, cost * 1.1 + 0.05)
+    lock = min(lock, 0.9 * BREAKEVEN_AT_R * risk_per_share)
+    if action == "BUY":
+        return math.ceil((entry + lock) * 100 - 1e-6) / 100
+    return math.floor((entry - lock) * 100 + 1e-6) / 100
+
+
+def replay_exits(action, entry, orig_stop, target, qty, entry_time, bars, bar_minutes=5, now=None):
+    """THE exit rules, shared by live paper trades and the backtest. For each candle after entry, in order:
+    time stop (exit at its open), stop, target, then move the stop (breakeven / trailing).
+    bars = iterable of (start_time, open, high, low). Returns exit=(price, reason, time) or None."""
+    buy = action == "BUY"
+    risk = abs(entry - orig_stop) if orig_stop else 0.0
+    stop, best, best_fav = orig_stop, entry, 0.0
+    lock = breakeven_stop(action, entry, risk, qty) if risk > 0 else None
+    hold_limit = entry_time + timedelta(minutes=MAX_HOLD_MINUTES) if entry_time is not None else None
+    bars_seen = 0
+
+    def label():
+        if orig_stop is None or abs(stop - orig_stop) < 1e-9:
+            return "STOP_LOSS"
+        return "TRAILING_STOP" if best_fav >= TRAIL_START_R * risk else "BREAKEVEN_STOP"
+
+    def result(exit_, both=False):
+        return {"exit": exit_, "stop": stop, "best_r": round(best_fav / risk, 2) if risk > 0 else 0.0,
+                "both_touched": both, "bars": bars_seen}
+
+    for start, o, h, l in bars:
+        bars_seen += 1
+        if start is not None and hold_limit is not None and start >= hold_limit:
+            return result((o, "TIME_STOP", start))
+        end = start + timedelta(minutes=bar_minutes) if start is not None else None
+        if end is not None and now is not None:
+            end = min(end, now)
+        stop_hit = stop is not None and (l <= stop if buy else h >= stop)
+        target_hit = target is not None and (h >= target if buy else l <= target)
+        if stop_hit:                       # if one candle touched both, assume the stop came first
+            return result((min(stop, o) if buy else max(stop, o), label(), end), both=target_hit)
+        if target_hit:
+            return result((target, "TARGET", end))
+        best = max(best, h) if buy else min(best, l)
+        best_fav = best - entry if buy else entry - best
+        if risk > 0 and best_fav >= BREAKEVEN_AT_R * risk:
+            moves = [lock]
+            if best_fav >= TRAIL_START_R * risk:
+                moves.append(round(best - TRAIL_DISTANCE_R * risk if buy else best + TRAIL_DISTANCE_R * risk, 2))
+            stop = max([stop] + moves) if buy else min([stop] + moves)
+    return result(None)
+
+
+def stop_and_target(entry_price, action, atr):
+    """ATR-based intraday stop and target (identical for live signals and the backtest)."""
+    atr = _num(atr) or 0.0
+    risk = LIVE_STOP_ATR * atr if atr > 0 else entry_price * 0.006
+    risk = min(max(risk, entry_price * MIN_STOP_PCT), entry_price * MAX_STOP_PCT)
+    # Round the stop first, then size the target from the ROUNDED risk and round it away from entry, so cheap
+    # stocks (paise-level ticks) never end up with a reward:risk below what the strategies require.
+    if action == "BUY":
+        sl = round(entry_price - risk, 2)
+        real_risk = max(entry_price - sl, 0.01)
+        target = round(entry_price + math.ceil(LIVE_RR * real_risk * 100) / 100, 2)
+    else:
+        sl = round(entry_price + risk, 2)
+        real_risk = max(sl - entry_price, 0.01)
+        target = round(entry_price - math.ceil(LIVE_RR * real_risk * 100) / 100, 2)
+    return target, sl
+
+
+def planned_quantity(price, stop, risk_per_trade, capital=CAPITAL):
+    """Shares so that a stop-out loses `risk_per_trade`, capped at TRADE_ALLOC of capital per position."""
+    per_share = abs(price - stop) if stop else 0.0
+    if price <= 0 or per_share <= 0:
+        return 0
+    return max(0, int(min(risk_per_trade / per_share + 1e-9, TRADE_ALLOC * capital / price)))
+
+
+def signal_context(signal, data, nifty_change_pct=None, vix=None, risk_per_trade=RISK_PER_TRADE):
+    """RECORD-ONLY measurements saved with every signal and trade. Nothing here blocks a trade."""
+    ctx = {"rel_strength": None, "prev_day_zone": None, "tod_volume": None, "cost_risk_pct": None, "india_vix": vix}
+    try:
+        price, stop = float(signal["entry"]), float(signal["stop_loss"])
+        qty = planned_quantity(price, stop, risk_per_trade)
+        if qty:
+            ctx["cost_risk_pct"] = round(100 * estimate_charges(signal["action"], qty, price, price) / (qty * abs(price - stop)), 1)
+        idx = _ist_index(data.index)
+        days = np.array(idx.date)
+        before = days < days[-1]
+        if before.any():
+            prev_day = days[before][-1]
+            prev = data[days == prev_day]
+            if nifty_change_pct is not None:
+                stock_change = (price / float(data["Close"][before].iloc[-1]) - 1) * 100
+                ctx["rel_strength"] = round(stock_change - nifty_change_pct, 2)
+            if len(prev) >= 10:
+                profile = calculate_market_profile_vectorized(prev["High"], prev["Low"], prev["Close"], prev["Volume"], bins=24)
+                if price > prev["High"].max():
+                    zone = "above prev high"
+                elif price < prev["Low"].min():
+                    zone = "below prev low"
+                elif price > profile["value_area_high"]:
+                    zone = "above value area"
+                elif price < profile["value_area_low"]:
+                    zone = "below value area"
+                else:
+                    zone = "inside value area"
+                ctx["prev_day_zone"] = zone
+        slots = np.array(idx.strftime("%H:%M"))
+        same_time = data["Volume"][(slots == slots[-1]) & before]
+        if len(same_time) >= 3 and same_time.mean() > 0:
+            ctx["tod_volume"] = round(float(data["Volume"].iloc[-1]) / float(same_time.mean()), 2)
+    except Exception as e:
+        logger.error(f"signal context failed for {signal.get('symbol')}: {e}")
+    return ctx
+
+
+CONTEXT_FIELDS = ("rel_strength", "prev_day_zone", "tod_volume", "cost_risk_pct", "india_vix")
 
 def ema(series, span):
     return series.ewm(span=span, adjust=False).mean()
@@ -2105,49 +2022,6 @@ def adx(high, low, close, period=14):
         return df["adx"].values
     except Exception:
         return np.array([20] * len(high))
-
-# FIXED Circular Market Mood Gauge Component with Rounded Percentages
-def create_circular_market_mood_gauge(index_name, current_value, change_percent, sentiment_score):
-    """Create a circular market mood gauge for Nifty50 and BankNifty"""
-    
-    # Round sentiment score and change percentage
-    sentiment_score = round(sentiment_score)
-    change_percent = round(change_percent, 2)
-    
-    # Determine sentiment color and text
-    if sentiment_score >= 70:
-        sentiment_color = "bullish"
-        sentiment_text = "BULLISH"
-        emoji = "📈"
-        progress_color = "#059669"
-    elif sentiment_score <= 30:
-        sentiment_color = "bearish"
-        sentiment_text = "BEARISH"
-        emoji = "📉"
-        progress_color = "#dc2626"
-    else:
-        sentiment_color = "neutral"
-        sentiment_text = "NEUTRAL"
-        emoji = "➡️"
-        progress_color = "#d97706"
-    
-    # Create circular gauge HTML
-    gauge_html = f"""
-    <div class="gauge-container">
-        <div class="gauge-title">{emoji} {index_name}</div>
-        <div class="gauge-progress" style="--progress: {sentiment_score}%; background: conic-gradient({progress_color} 0% {sentiment_score}%, #e5e7eb {sentiment_score}% 100%);">
-            <div class="gauge-progress-inner">
-                {sentiment_score}%
-            </div>
-        </div>
-        <div class="gauge-value">₹{current_value:,.0f}</div>
-        <div class="gauge-sentiment {sentiment_color}">{sentiment_text}</div>
-        <div style="color: {'#059669' if change_percent >= 0 else '#dc2626'}; font-size: 12px; margin-top: 3px;">
-            {change_percent:+.2f}%
-        </div>
-    </div>
-    """
-    return gauge_html
 
 # ============================================================
 # "How To Analyze Stocks" — 16-Point Fundamental Checklist
@@ -2369,11 +2243,56 @@ class EnhancedDataManager:
             return None
         htf = self._fetch_yf(symbol, period="60d", interval="1h")
         if htf is not None and len(htf) >= 50:
-            if isinstance(htf.columns, pd.MultiIndex):
-                htf.columns = ["_".join(map(str, col)).strip() for col in htf.columns.values]
+            htf = flatten_yf_columns(htf)
             htf = htf.rename(columns={c: c.capitalize() for c in htf.columns})
-            return htf["Close"]
+            return htf["Close"].dropna()
         return None
+
+    def get_signal_data(self, symbol):
+        """15m candles that have CLOSED, with indicators. Signals, the quality filter and the backtest use this,
+        so a signal cannot appear and vanish while a candle is forming. attrs['last_price'] is the latest price."""
+        full = self.get_stock_data(symbol, "15m")
+        if full is None or len(full) == 0 or bool(full.attrs.get("is_demo", False)):
+            return full
+        closed = closed_candles(full, "15m")
+        attrs = dict(full.attrs, last_price=float(full["Close"].iloc[-1]),
+                     candle_time=None if not len(closed) else _ist_index(closed.index)[-1])
+        if len(closed) != len(full):
+            closed = closed.copy()
+            if len(closed) >= 20:
+                # every other indicator only looks backwards; support/resistance must be rebuilt without the forming bar
+                sr = calculate_support_resistance_advanced(closed["High"], closed["Low"], closed["Close"])
+                closed["Support"], closed["Resistance"] = sr["support"], sr["resistance"]
+        closed.attrs = attrs
+        return closed
+
+    def get_index_snapshot(self, symbol):
+        """Last value and change from the previous day's close for an index (None if unavailable)."""
+        if not hasattr(self, "_index_cache"):
+            self._index_cache = {}
+        key = (symbol, self._data_mode())
+        hit = self._index_cache.get(key)
+        if hit and time.time() - hit[0] < 30:
+            return hit[1]
+        snap = None
+        try:
+            df = self._kite_candles(symbol, "15m")
+            source = "kite"
+            if (df is None or len(df) == 0) and self._data_mode() != "kite":
+                df = flatten_yf_columns(self._fetch_yf(symbol, "5d", "15m"))
+                source = "yahoo"
+            if df is not None and len(df):
+                df = df.rename(columns={c: str(c).capitalize() for c in df.columns})
+                close = df["Close"].dropna()
+                days = np.array(_ist_index(close.index).date)
+                earlier = close[days < days[-1]]
+                last = float(close.iloc[-1])
+                snap = {"last": last, "source": source, "date": days[-1],
+                        "change_pct": (last / float(earlier.iloc[-1]) - 1) * 100 if len(earlier) else None}
+        except Exception as e:
+            logger.error(f"index snapshot failed for {symbol}: {e}")
+        self._index_cache[key] = (time.time(), snap)
+        return snap
 
     def _validate_live_price(self, symbol):
         now_ts = time.time()
@@ -2392,7 +2311,7 @@ class EnhancedDataManager:
             self.price_cache[key] = {"price": round(price, 2), "ts": now_ts}
             return round(price, 2)
         if self._data_mode() == "kite":
-            return float(self.price_cache.get(key, {}).get("price", 1000.0))
+            return self.price_cache.get(key, {}).get("price")   # None = no real price (never a made-up one)
         try:
             ticker = get_yf_ticker(symbol)
             df = ticker.history(period="1d", interval="1m")
@@ -2407,10 +2326,7 @@ class EnhancedDataManager:
                 return round(price, 2)
         except Exception:
             pass
-        known = {"RELIANCE.NS": 2750.0, "TCS.NS": 3850.0, "HDFCBANK.NS": 1650.0}
-        base = known.get(symbol, 1000.0)
-        self.price_cache[key] = {"price": float(base), "ts": now_ts}
-        return float(base)
+        return None   # no real price available (never a made-up one)
 
     @st.cache_data(ttl=30)
     def _fetch_yf(_self, symbol, period, interval):
@@ -2459,9 +2375,8 @@ class EnhancedDataManager:
         if df is None or df.empty or len(df) < 20:
             return self.create_validated_demo_data(symbol)
 
-        if isinstance(df.columns, pd.MultiIndex):
-            df.columns = ["_".join(map(str, col)).strip() for col in df.columns.values]
-        df = df.rename(columns={c: c.capitalize() for c in df.columns})
+        df = flatten_yf_columns(df)
+        df = df.rename(columns={c: str(c).capitalize() for c in df.columns})
         expected = ["Open", "High", "Low", "Close", "Volume"]
         for e in expected:
             if e not in df.columns:
@@ -2476,9 +2391,11 @@ class EnhancedDataManager:
         try:
             if source != "yahoo":
                 raise RuntimeError("kite candles already include the live bar")
+            if len(closed_candles(df, interval)) == len(df):
+                raise RuntimeError("last candle is complete: keep its real close")
             live_price = self._validate_live_price(symbol)
             current_close = df["Close"].iloc[-1]
-            price_diff_pct = abs(live_price - current_close) / max(current_close, 1e-6)
+            price_diff_pct = abs(live_price - current_close) / max(current_close, 1e-6) if live_price else 0.0
             if price_diff_pct > 0.005:
                 df.iloc[-1, df.columns.get_loc("Close")] = live_price
                 df.iloc[-1, df.columns.get_loc("High")] = max(df.iloc[-1]["High"], live_price)
@@ -2522,11 +2439,12 @@ class EnhancedDataManager:
         # Neutral (0) fails both the `== 1` and `== -1` checks, so a missing
         # confirmation correctly blocks the signal instead of faking one.
         try:
-            htf_close = self._get_htf_close(symbol)
+            htf_close = self._get_htf_close(symbol) if interval == "15m" else None
             if htf_close is not None:
-                htf_ema50 = ema(htf_close, 50).iloc[-1]
-                htf_ema200 = ema(htf_close, 200).iloc[-1] if len(htf_close) > 200 else ema(htf_close, 100).iloc[-1]
-                df["HTF_Trend"] = 1 if htf_ema50 > htf_ema200 else -1
+                fast = ema(htf_close, 50)
+                slow = ema(htf_close, 200 if len(htf_close) > 200 else 100)
+                trend = np.where(fast > slow, 1, -1)
+                df["HTF_Trend"] = align_htf_trend(df.index, htf_close.index, trend)   # as known at each candle
             else:
                 df["HTF_Trend"] = 0  # unavailable -> neutral, not bullish
         except Exception:
@@ -2537,7 +2455,7 @@ class EnhancedDataManager:
         return df
 
     def create_validated_demo_data(self, symbol):
-        live = self._validate_live_price(symbol)
+        live = self._validate_live_price(symbol) or 1000.0   # demo shape only; frames are flagged is_demo
         periods = 300
         end = now_indian()
         dates = pd.date_range(end=end, periods=periods, freq="15min")
@@ -2585,7 +2503,7 @@ class EnhancedDataManager:
         estimate if live data isn't available for this symbol.
         """
         try:
-            data = self.get_stock_data(symbol, "15m")
+            data = self.get_signal_data(symbol)
             return self.backtest_engine.calculate_historical_accuracy(symbol, strategy, data)
         except Exception as e:
             logger.error(f"get_historical_accuracy failed for {symbol}/{strategy}: {e}")
@@ -2671,19 +2589,8 @@ class EnhancedDataManager:
         except:
             return "NEUTRAL"
     
-    def check_risk_limits(self, symbol, action, quantity, price, current_positions):
-        """Check risk limits before trade execution"""
-        return self.risk_manager.check_trade_viability(symbol, action, quantity, price, current_positions)
-    
     def calculate_optimal_position_size(self, symbol, win_probability, win_loss_ratio, available_capital, price, atr, stop_loss=None, risk_pct=0.005):
-        """
-        Calculate position size. Primary method is risk-based (risk_pct of
-        equity divided by the actual stop distance), capped by a
-        fractional-Kelly quantity and a hard concentration ceiling. See
-        AdvancedRiskManager.calculate_risk_based_position_size for details.
-        Falls back to plain (half-)Kelly sizing only if no stop_loss is
-        available at all.
-        """
+        """Legacy helper (the trader sizes with max_quantity)."""
         if stop_loss is not None:
             return self.risk_manager.calculate_risk_based_position_size(
                 available_capital, price, stop_loss,
@@ -2692,10 +2599,11 @@ class EnhancedDataManager:
         return self.risk_manager.calculate_kelly_position_size(
             win_probability, win_loss_ratio, available_capital, price, atr
         )
-    
-    def filter_high_quality_signals(self, signals, require_adx=True, diag=None):
+
+    def filter_high_quality_signals(self, signals, require_adx=True, diag=None, rejected=None):
         """Filter signals for high quality"""
-        return self.signal_filter.filter_high_quality_signals(signals, self, require_adx=require_adx, diag=diag)
+        return self.signal_filter.filter_high_quality_signals(signals, self, require_adx=require_adx, diag=diag,
+                                                              rejected=rejected)
     
     def get_kite_data(self, instrument_token, interval="minute", days=1):
         """Get data from Kite Connect"""
@@ -2714,50 +2622,26 @@ class EnhancedDataManager:
 # RealBacktestEngine (simplified for stability)
 class RealBacktestEngine:
     """
-    Genuine (if simplified) walk-forward backtest, replacing the old fixed
-    accuracy_map — see review item #1: a system that prints "82% historical
-    accuracy" from a hardcoded number rather than from actual historical
-    trades is dangerously misleading.
+    Walk-forward check of each strategy on the candles already fetched for one stock.
 
-    Method: replay each strategy's entry condition bar-by-bar over the
-    historical window that has ALREADY been fetched (no lookahead — every
-    condition uses only data available up to and including that bar), and
-    when triggered, simulate forward to see whether a 2R target or 1R stop
-    (built the same way calculate_improved_stop_target sizes trades) is hit
-    first within a fixed lookahead window.
+    It follows the live paper rules:
+      - entry at the close of a signal candle, only inside the 9:30-15:00 window,
+      - the same ATR stop and target as a live signal (stop_and_target),
+      - the same exits (replay_exits): stop, target, breakeven, trailing, time stop, 15:10 square-off,
+      - one position per stock/strategy at a time,
+      - a WIN means the result is positive AFTER estimated charges.
+    Each candle sees only information that existed when it closed (support/resistance are recomputed per candle;
+    the 1h trend is the one already complete at that time).
 
-    Known limitations (documented rather than hidden):
-      - Support/Resistance are now computed point-in-time per backtest bar
-        (see _point_in_time_support_resistance) using only a trailing window
-        of prior bars — this closes the look-ahead gap from the previous
-        version, which reused S/R columns computed once over the whole
-        fetched window.
-      - Same-bar SL/TP collisions (a single candle's range touching both
-        levels) are tracked separately and conservatively resolved as a loss,
-        since OHLCV alone can't tell you the intrabar order of touches — see
-        `same_bar_collisions` in get_last_stats().
-      - The lookback window is whatever get_stock_data fetched (7 days of
-        15m bars ≈ 180-250 bars), so trade counts per symbol will be modest.
-        This is a real per-symbol walk-forward stat, not a large multi-year
-        study — treat the output as "recent local expectancy", not a
-        definitive edge, and prefer the blended prior below when the sample
-        is thin.
-      - This does NOT implement the train/validation/out-of-sample split or
-        multi-symbol pooling recommended in the review (items #24) — that
-        needs a persistent trade log across sessions/symbols, which is a
-        larger project (see RealBacktestEngine.calculate_historical_accuracy
-        docstring notes above for what would be needed next).
+    Remaining differences from live: exits are checked on 15m candles (live uses 5m), if one candle touches both
+    stop and target the stop is assumed first, fills have no slippage, and the quality filter is not applied.
+    The history is short (about 7-10 sessions), so thin samples are blended with a prior estimate.
     """
 
     MIN_TRADES_FOR_TRUST = 15   # below this, blend towards the static prior
-    LOOKAHEAD_BARS = 16         # ~4 hours on 15m bars
-    RISK_MULT_STOP = LIVE_STOP_ATR   # identical to the live stop distance (calculate_improved_stop_target)
-    RISK_MULT_TARGET = LIVE_RR       # identical to the live target multiple
 
-    # Conservative, clearly-labeled PRIOR estimates used only (a) as a
-    # Bayesian-style blend when the walk-forward sample is small, or (b) as
-    # an emergency fallback if data is unavailable/demo. These are NOT
-    # presented as measured accuracy on their own anymore.
+    # Conservative PRIOR estimates used only (a) blended in when the sample is small, or (b) as a fallback when
+    # data is unavailable. They are NOT measured accuracy.
     PRIOR_ESTIMATES = {
         "Multi_Confirmation": 0.70, "Enhanced_EMA_VWAP": 0.68, "Volume_Breakout": 0.65,
         "RSI_Divergence": 0.62, "MACD_Trend": 0.60, "EMA_VWAP_Confluence": 0.62,
@@ -2768,7 +2652,7 @@ class RealBacktestEngine:
     }
 
     def __init__(self):
-        self.historical_results = {}   # cache: (symbol, strategy, n_bars, last_ts) -> result dict
+        self.historical_results = {}   # cache: (symbol, strategy, n_bars) -> result dict
         self.cache_ttl_seconds = 900    # recompute at most every 15 minutes per symbol/strategy
 
     @staticmethod
@@ -2857,52 +2741,40 @@ class RealBacktestEngine:
             close = float(df["Close"].iloc[i])
             return close * 0.98, close * 1.02
 
-    def _simulate_forward(self, df, entry_idx, action, entry_price, atr):
-        """
-        Given a trigger bar, simulate forward using High/Low of the following
-        bars to see whether target or stop is hit first.
-        Returns (outcome, same_bar_collision) where outcome is "WIN"/"LOSS"/None
-        and same_bar_collision is True if a single bar's range touched BOTH
-        the stop and the target (in which case we conservatively assume the
-        stop was hit first, since intrabar order is unknown from OHLCV alone —
-        see review: this is a labeled assumption, not a measured fact).
-        """
-        if atr is None or atr <= 0 or np.isnan(atr):
-            atr = max(entry_price * 0.005, 0.01)
-        if action == "BUY":
-            stop = entry_price - atr * self.RISK_MULT_STOP
-            target = entry_price + atr * self.RISK_MULT_STOP * self.RISK_MULT_TARGET
+    def _simulate_forward(self, df, times, entry_idx, action, entry_price, atr):
+        """Trade a signal on candle `entry_idx` (entry at its close) with the live exit rules.
+        Returns dict(net_r, reason, exit_idx, both_touched), or None if it cannot be judged
+        (outside the entry window, or the day's candles end before the trade does)."""
+        decided = times[entry_idx] + pd.Timedelta(minutes=15)
+        if not (TRADE_WINDOW_START <= decided.time() <= TRADE_WINDOW_END):
+            return None
+        target, stop = stop_and_target(entry_price, action, atr)
+        qty = planned_quantity(entry_price, stop, RISK_PER_TRADE)
+        if qty < 1:
+            return None
+        day = times[entry_idx].date()
+        later = []
+        for j in range(entry_idx + 1, len(df)):
+            if times[j].date() != day or times[j].time() >= SQUARE_OFF_TIME:
+                break
+            later.append(j)
+        bars = [(times[j], float(df["Open"].iat[j]), float(df["High"].iat[j]), float(df["Low"].iat[j])) for j in later]
+        res = replay_exits(action, entry_price, stop, target, qty, decided, bars, bar_minutes=15)
+        if res["exit"] is not None:
+            price, reason, _ = res["exit"]
+            exit_idx = later[res["bars"] - 1]
+        elif later and times[later[-1]].time() >= dt_time(15, 0):
+            exit_idx = later[-1]
+            price, reason = float(df["Close"].iat[exit_idx]), "EOD_AUTO_CLOSE"
         else:
-            stop = entry_price + atr * self.RISK_MULT_STOP
-            target = entry_price - atr * self.RISK_MULT_STOP * self.RISK_MULT_TARGET
-
-        window = df.iloc[entry_idx + 1: entry_idx + 1 + self.LOOKAHEAD_BARS]
-        for _, bar in window.iterrows():
-            if action == "BUY":
-                stop_hit = bar["Low"] <= stop
-                target_hit = bar["High"] >= target
-            else:
-                stop_hit = bar["High"] >= stop
-                target_hit = bar["Low"] <= target
-            if stop_hit and target_hit:
-                return "LOSS", True   # ambiguous same-bar collision; conservative assumption
-            if stop_hit:
-                return "LOSS", False
-            if target_hit:
-                return "WIN", False
-        return None, False  # neither hit within the lookahead window
+            return None
+        econ = trade_economics({"action": action, "quantity": qty, "entry_price": entry_price,
+                                "initial_stop": stop}, exit_price=price)
+        return {"net_r": econ["r"], "reason": reason, "exit_idx": exit_idx, "both_touched": res["both_touched"]}
 
     def calculate_historical_accuracy(self, symbol, strategy, data):
-        """
-        Real walk-forward win-rate for `strategy` on `symbol`, computed from
-        the historical bars in `data`, using point-in-time Support/Resistance
-        (no look-ahead — see _point_in_time_support_resistance) and tracking
-        same-bar SL/TP collisions separately rather than silently folding
-        them into the loss count. Falls back to a labeled prior estimate
-        (blended, or fully if no usable data) — see PRIOR_ESTIMATES.
-        Returns a float win rate. Use get_last_stats() for the full detail
-        (trades, wins, losses, collisions, expectancy_R).
-        """
+        """Share of simulated trades that were positive after charges (see the class notes).
+        Use get_last_stats() for trades, wins, average net R and exit reasons."""
         try:
             if data is None or len(data) < 60 or bool(getattr(data, "attrs", {}).get("is_demo", False)):
                 return self.PRIOR_ESTIMATES.get(strategy, 0.6)
@@ -2915,55 +2787,49 @@ class RealBacktestEngine:
 
             df = data.copy()
             df["Vol_Avg"] = df["Volume"].rolling(20).mean()
+            times = _ist_index(df.index)
 
-            wins, losses, collisions = 0, 0, 0
+            results = []
+            busy_until = -1
             warmup = 55  # let EMA50/ADX/etc. stabilize before trusting a signal
-            end = len(df) - self.LOOKAHEAD_BARS - 1
-            for i in range(warmup, max(warmup, end)):
+            for i in range(warmup, len(df) - 1):
+                if i <= busy_until:
+                    continue          # the previous simulated trade is still open
+                decided = times[i] + pd.Timedelta(minutes=15)
+                if not (TRADE_WINDOW_START <= decided.time() <= TRADE_WINDOW_END):
+                    continue
                 row = df.iloc[i]
-                prev_rsi = df["RSI14"].iloc[i - 1] if i > 0 else None
-                # Point-in-time S/R: computed from bars [0..i] only, never the
-                # whole fetched window (see _point_in_time_support_resistance).
+                prev_rsi = df["RSI14"].iloc[i - 1]
                 support, resistance = self._point_in_time_support_resistance(df, i)
                 action = self._entry_condition(strategy, row, prev_rsi, support=support, resistance=resistance)
                 if action is None:
                     continue
-                atr = row.get("ATR", None)
-                outcome, same_bar_collision = self._simulate_forward(df, i, action, float(row["Close"]), atr)
-                if same_bar_collision:
-                    collisions += 1
-                if outcome == "WIN":
-                    wins += 1
-                elif outcome == "LOSS":
-                    losses += 1
-                # outcome is None (neither hit within lookahead) -> excluded
+                res = self._simulate_forward(df, times, i, action, float(row["Close"]), row.get("ATR", None))
+                if res is None:
+                    continue
+                results.append(res)
+                busy_until = res["exit_idx"]
 
-            total = wins + losses
+            total = len(results)
+            wins = sum(1 for r in results if r["net_r"] > 0)
             prior = self.PRIOR_ESTIMATES.get(strategy, 0.6)
-
             if total == 0:
                 win_rate = prior
+            elif total < self.MIN_TRADES_FOR_TRUST:
+                weight = total / self.MIN_TRADES_FOR_TRUST      # thin sample: simple shrinkage towards the prior
+                win_rate = weight * wins / total + (1 - weight) * prior
             else:
-                measured = wins / total
-                if total < self.MIN_TRADES_FOR_TRUST:
-                    # Blend towards the prior when the sample is thin, weighted
-                    # by how much data we actually have (simple shrinkage).
-                    weight = total / self.MIN_TRADES_FOR_TRUST
-                    win_rate = weight * measured + (1 - weight) * prior
-                else:
-                    win_rate = measured
-
+                win_rate = wins / total
             win_rate = max(0.3, min(0.9, win_rate))
-            # Expectancy in R, using this engine's own target/stop multiples
-            # (RISK_MULT_TARGET for a win, -1R for a loss) — see review's point
-            # that win-rate alone is the wrong thing to rank on; expectancy
-            # is what should ultimately drive signal ranking.
-            expectancy_r = (win_rate * self.RISK_MULT_TARGET) - ((1 - win_rate) * 1.0)
 
+            exits = {}
+            for r in results:
+                exits[r["reason"]] = exits.get(r["reason"], 0) + 1
             self.historical_results[cache_key] = {
-                "win_rate": win_rate, "trades": total, "wins": wins, "losses": losses,
-                "same_bar_collisions": collisions, "expectancy_r": expectancy_r,
-                "last_ts": last_ts, "computed_at": time.time(),
+                "win_rate": win_rate, "trades": total, "wins": wins, "losses": total - wins,
+                "same_bar_collisions": sum(1 for r in results if r["both_touched"]),
+                "expectancy_r": (sum(r["net_r"] for r in results) / total) if total else None,
+                "exits": exits, "last_ts": last_ts, "computed_at": time.time(),
             }
             return win_rate
         except Exception as e:
@@ -3008,6 +2874,10 @@ class MultiStrategyIntradayTrader:
         self.signal_history = []
         self.auto_close_triggered = False
         self.last_auto_execution_time = 0
+        self.risk_per_trade = RISK_PER_TRADE
+        self.daily_loss_limit = DAILY_LOSS_LIMIT
+        self.loss_limit_hit = None
+        self.unpriced = {}          # symbol -> why it could not be squared off (no real price)
         
         # Initialize strategy performance for ALL strategies
         self.strategy_performance = {}
@@ -3024,7 +2894,7 @@ class MultiStrategyIntradayTrader:
         self.ml_enhancer = MLSignalEnhancer()
         self.regime_detector = MarketRegimeDetector()
         self.portfolio_optimizer = PortfolioOptimizer()
-        self.backtest_engine = RealBacktestEngine()
+        self.backtest_engine = self.data_manager.backtest_engine
         # Load everything that was saved before (open positions, cash, history) so a page refresh loses nothing
         try:
             self.restore_from_db()
@@ -3040,16 +2910,131 @@ class MultiStrategyIntradayTrader:
             self.auto_close_triggered = False
             self.last_reset = current_date
 
+    def entry_block_reason(self):
+        """Why NO new auto entry is possible right now (None = entries allowed)."""
+        if not in_trading_window() or should_auto_close():      # 9:30 AM - 3:00 PM IST only
+            return "outside the 9:30-15:00 entry window"
+        why = self.loss_limit_reason()
+        if why:
+            return why
+        if self.auto_trades_count >= MAX_AUTO_TRADES or self.daily_trades >= MAX_DAILY_TRADES:
+            return "daily trade cap reached"
+        if self.open_count() >= MAX_OPEN_POSITIONS:
+            return f"max {MAX_OPEN_POSITIONS} open positions"
+        return None
+
     def can_auto_trade(self):
         """Check if auto trading is allowed"""
-        can_trade = (
-            self.auto_trades_count < MAX_AUTO_TRADES and 
-            self.daily_trades < MAX_DAILY_TRADES and
-            self.open_count() < MAX_OPEN_POSITIONS and
-            in_trading_window() and      # 9:30 AM - 3:00 PM IST only
-            not should_auto_close()      # no new intraday entries after 15:10 square-off
-        )
-        return can_trade
+        return self.entry_block_reason() is None
+
+    # ------------------------------------------------------------------ today's result and risk
+    def todays_closed(self):
+        today = now_indian().date()
+        return [t for t in self.trade_log if t.get("status") == "CLOSED"
+                and t.get("exit_time") is not None and t["exit_time"].date() == today]
+
+    def day_stats(self):
+        """Today's result after estimated charges, and what is still at risk."""
+        closed = [trade_economics(t) for t in self.todays_closed()]
+        stats = {"closed": len(closed), "wins": sum(1 for e in closed if e["net"] > 0),
+                 "gross": sum(e["gross"] for e in closed), "charges": sum(e["charges"] for e in closed),
+                 "net": sum(e["net"] for e in closed), "r": sum(e["r"] or 0.0 for e in closed),
+                 "open_net": 0.0, "open_risk": 0.0, "if_stopped": 0.0}
+        for p in self.open_positions():
+            last = p.get("current_price") or p["entry_price"]
+            now_e = trade_economics(p, exit_price=last)
+            stop = p.get("stop_loss") or p["entry_price"]
+            stop_e = trade_economics(p, exit_price=stop)
+            stats["open_net"] += now_e["net"]
+            stats["if_stopped"] += stop_e["net"]
+            stats["open_risk"] += max(0.0, -stop_e["net"])
+        stats["day_net"] = stats["net"] + stats["open_net"]
+        stats["day_if_stopped"] = stats["net"] + stats["if_stopped"]
+        stats["loss_used"] = max(0.0, -stats["day_net"])
+        return stats
+
+    def loss_limit_reason(self):
+        """Once today's net result (closed + open, after charges) reaches the limit, no new trades until tomorrow.
+        Open positions keep their own stops."""
+        key = (now_indian().date(), self.daily_loss_limit)      # changing the limit in the sidebar re-evaluates it
+        if self.loss_limit_hit != key and self.day_stats()["day_net"] <= -self.daily_loss_limit:
+            self.loss_limit_hit = key
+        if self.loss_limit_hit == key:
+            return "daily loss limit reached"
+        return None
+
+    def max_quantity(self, action, price, stop):
+        """(shares allowed, which limit decided it) for one new position."""
+        per_share = abs(price - stop) if stop else 0.0
+        if price <= 0 or per_share <= 0:
+            return 0, "no valid stop distance"
+        unit_cash = price if action == "BUY" else price * 0.2
+        limits = {
+            f"risk per trade Rs {self.risk_per_trade:,.0f}": int(self.risk_per_trade / per_share + 1e-9),
+            f"{int(TRADE_ALLOC * 100)}% of capital per position": int(TRADE_ALLOC * self.initial_capital / price),
+            f"gross exposure cap {int(MAX_GROSS_EXPOSURE * 100)}%": self.exposure_room_qty(price),
+            "available cash": int(max(self.cash, 0.0) / unit_cash),
+        }
+        name = min(limits, key=limits.get)
+        return max(0, limits[name]), name
+
+    def refresh_signal(self, signal):
+        """Re-price a signal just before entry. Returns (reject_reason or None, detail, signal)."""
+        price = self._live_close(signal["symbol"])
+        if price is None:
+            return "no live price to confirm the entry", "", signal
+        stop, target = signal.get("stop_loss"), signal.get("target")
+        if not stop or not target or abs(signal["entry"] - stop) <= 0:
+            return "no valid stop distance", "", signal
+        drift = abs(price - signal["entry"]) / abs(signal["entry"] - stop)
+        if drift > MAX_ENTRY_DRIFT_R:
+            return ("price moved since the scan",
+                    f"{drift:.2f}R: {signal['entry']:.2f} -> {price:.2f}", signal)
+        shift = price - signal["entry"]
+        return None, "", dict(signal, entry=price, current_price=price,
+                              stop_loss=round(stop + shift, 2), target=round(target + shift, 2))
+
+    def signal_meta(self, signal):
+        meta = {
+            "confidence": signal.get("confidence"), "quality_score": signal.get("quality_score"),
+            "risk_reward": signal.get("risk_reward"), "signal_score": signal.get("score"),
+            "rsi": signal.get("rsi"), "volume_ratio": signal.get("volume_ratio"),
+            "data_source": signal.get("data_source"), "universe": st.session_state.get("universe_select"),
+            "signal_candle": signal.get("signal_candle"),
+        }
+        meta.update({k: signal.get(k) for k in CONTEXT_FIELDS})
+        return meta
+
+    def execute_signal(self, signal):
+        """A 'click to execute' on a scanner signal: fresh price, risk-based size, same limits as auto entries."""
+        why, detail, fresh = self.refresh_signal(signal)
+        if why:
+            self.log_signal(signal, "REJECTED", why, detail)
+            return False, f"Not entered: {why} {detail}"
+        qty, limit_name = self.max_quantity(fresh["action"], fresh["entry"], fresh["stop_loss"])
+        success, msg = (False, f"Blocked: no quantity possible ({limit_name})") if qty < 1 else self.execute_trade(
+            symbol=fresh["symbol"], action=fresh["action"], quantity=qty, price=fresh["entry"],
+            stop_loss=fresh["stop_loss"], target=fresh["target"], win_probability=fresh.get("win_probability", 0.75),
+            strategy=fresh.get("strategy"), is_demo_data=fresh.get("is_demo", False), meta=self.signal_meta(fresh))
+        self.log_signal(fresh, "TRADED" if success else "REJECTED", "entered (manual click)" if success else msg, msg)
+        return success, msg
+
+    def log_signal(self, signal, status, reason, detail=""):
+        self.log_signal_rows([self._signal_row(signal, status, reason, detail)])
+
+    def _signal_row(self, signal, status, reason, detail=""):
+        now = now_indian()
+        row = {k: signal.get(k) for k in ("symbol", "strategy", "action", "entry", "stop_loss", "target",
+                                          "quality_score") + CONTEXT_FIELDS}
+        row.update(trade_date=now.strftime("%Y-%m-%d"), status=status, reason=reason, detail=detail,
+                   first_time=now.strftime("%H:%M:%S"), last_time=now.strftime("%H:%M:%S"))
+        return row
+
+    def log_signal_rows(self, rows):
+        try:
+            self.data_manager.database.log_signals(rows)
+        except Exception as e:
+            logger.error(f"signal log failed: {e}")
 
     # ------------------------------------------------------------------ entry limits (concentration control)
     def open_positions(self):
@@ -3087,7 +3072,7 @@ class MultiStrategyIntradayTrader:
 
     def calculate_support_resistance(self, symbol, current_price):
         try:
-            data = self.data_manager.get_stock_data(symbol, "15m")
+            data = self.data_manager.get_signal_data(symbol)
             if data is None or len(data) < 20:
                 return current_price * 0.98, current_price * 1.02
             return float(data["Support"].iloc[-1]), float(data["Resistance"].iloc[-1])
@@ -3127,34 +3112,13 @@ class MultiStrategyIntradayTrader:
         e.g. POWERGRID BUY at 267.50 got a stop 3.9% away and a target 9.8% away. A 10% intraday move almost never
         happens, so trades were never stopped or targeted and simply drifted to the 15:10 square-off.
         Now the risk is ATR-based (support/resistance are still returned for display only)."""
-        try:
-            atr = float(atr)
-        except Exception:
-            atr = 0.0
-        risk = LIVE_STOP_ATR * atr if atr > 0 else entry_price * 0.006
-        risk = min(max(risk, entry_price * MIN_STOP_PCT), entry_price * MAX_STOP_PCT)
-        # Round the stop first, then size the target from the ROUNDED risk and round it away from entry, so cheap
-        # stocks (paise-level ticks) never end up with a reward:risk below what the strategies require.
-        import math
-        if action == "BUY":
-            sl = round(entry_price - risk, 2)
-            real_risk = max(entry_price - sl, 0.01)
-            target = round(entry_price + math.ceil(LIVE_RR * real_risk * 100) / 100, 2)
-        else:
-            sl = round(entry_price + risk, 2)
-            real_risk = max(sl - entry_price, 0.01)
-            target = round(entry_price - math.ceil(LIVE_RR * real_risk * 100) / 100, 2)
-        return target, sl
+        return stop_and_target(entry_price, action, atr)
 
     def equity(self):
         total = float(self.cash)
         for symbol, pos in self.positions.items():
             if pos.get("status") == "OPEN":
-                try:
-                    data = self.data_manager.get_stock_data(symbol, "5m")
-                    price = float(data["Close"].iloc[-1]) if data is not None and len(data) > 0 else pos["entry_price"]
-                except Exception:
-                    price = pos["entry_price"]
+                price = self._live_close(symbol) or pos.get("current_price") or pos["entry_price"]
                 if pos.get("action") == "SELL":
                     # short: cash only had the margin deducted, so equity = margin + unrealised P&L
                     total += pos.get("margin_used", 0.0) + (pos["entry_price"] - price) * pos["quantity"]
@@ -3163,30 +3127,43 @@ class MultiStrategyIntradayTrader:
         return total
 
     def execute_trade(self, symbol, action, quantity, price, stop_loss=None, target=None, win_probability=0.75, auto_trade=False, strategy=None, is_demo_data=False, meta=None):
-        # SAFETY: never let a trade (paper or real) execute against synthetic/
-        # demo price data. Demo data is randomly generated (see
-        # create_validated_demo_data) purely so the UI has something to show
-        # when the live feed is unavailable; it must not silently produce a
-        # signal that looks tradeable.
+        """Open a paper position. Every entry (auto or manual) passes through the same limits here;
+        a quantity above a limit is REDUCED to it."""
+        # SAFETY: never trade on synthetic/demo price data (randomly generated, only so the UI has something to show)
         if is_demo_data:
             return False, "Blocked: underlying data is synthetic/demo (live feed unavailable) — no trade placed"
 
-        # NEW: Risk check before execution
-        risk_ok, risk_msg = self.data_manager.check_risk_limits(symbol, action, quantity, price, self.positions)
-        if not risk_ok:
-            return False, f"Risk check failed: {risk_msg}"
-            
         self.reset_daily_counts()
+        if symbol in self.positions:
+            return False, f"{symbol} already has an open position"
+        if not price or price <= 0 or action not in ("BUY", "SELL"):
+            return False, "Invalid price or side"
+        if should_auto_close() or not in_trading_window():
+            return False, "New entries are allowed only 09:30 - 15:00 IST on market days"
+        why = self.loss_limit_reason()
+        if why:
+            return False, f"Blocked: {why}"
         if self.daily_trades >= MAX_DAILY_TRADES:
             return False, "Daily trade limit reached"
         if self.stock_trades >= MAX_STOCK_TRADES:
             return False, "Stock trade limit reached"
         if auto_trade and self.auto_trades_count >= MAX_AUTO_TRADES:
             return False, "Auto trade limit reached"
+        why = self.entry_limit_reason({"action": action, "strategy": None if strategy == "Manual" else strategy})
+        if why:
+            return False, f"Blocked: {why}"
+        if not stop_loss or (action == "BUY" and stop_loss >= price) or (action == "SELL" and stop_loss <= price):
+            return False, "Blocked: a stop-loss on the losing side of the entry is required"
 
+        allowed, limit_name = self.max_quantity(action, float(price), float(stop_loss))
+        requested = int(quantity)
+        quantity = min(requested, allowed)
+        if quantity < 1:
+            return False, f"Blocked: no quantity possible ({limit_name})"
         trade_value = float(quantity) * float(price)
-        if action == "BUY" and trade_value > self.cash:
-            return False, "Insufficient capital"
+        meta = dict(meta or {})
+        meta["cost_risk_pct"] = round(100 * estimate_charges(action, quantity, price, price)
+                                      / (quantity * abs(price - stop_loss)), 1)
 
         trade_id = f"TRADE_{symbol}_{len(self.trade_log)}_{int(time.time())}"
         record = {
@@ -3196,7 +3173,9 @@ class MultiStrategyIntradayTrader:
             "quantity": int(quantity),
             "entry_price": float(price), 
             "stop_loss": float(stop_loss) if stop_loss else None,
-            "target": float(target) if target else None, 
+            "target": float(target) if target else None,
+            "initial_stop": float(stop_loss),
+            "orig_stop": float(stop_loss),
             "timestamp": now_indian(),
             "status": "OPEN", 
             "current_pnl": 0.0, 
@@ -3206,7 +3185,7 @@ class MultiStrategyIntradayTrader:
             "entry_time": now_indian().strftime("%H:%M:%S"),
             "auto_trade": auto_trade,
             "strategy": strategy,
-            "meta": dict(meta or {})
+            "meta": meta
         }
 
         if action == "BUY":
@@ -3234,7 +3213,8 @@ class MultiStrategyIntradayTrader:
         except Exception as e:
             logger.error(f"Failed to log trade: {e}")
 
-        return True, f"{'[AUTO] ' if auto_trade else ''}{action} {int(quantity)} {symbol} @ ₹{price:.2f} | Strategy: {strategy}"
+        note = f" | qty reduced from {requested}: {limit_name}" if quantity < requested else ""
+        return True, f"{'[AUTO] ' if auto_trade else ''}{action} {int(quantity)} {symbol} @ ₹{price:.2f} | Strategy: {strategy}{note}"
 
     # NEW: High Accuracy Midcap Strategies
     def generate_high_accuracy_signals(self, symbol, data):
@@ -3368,18 +3348,13 @@ class MultiStrategyIntradayTrader:
     def update_positions_pnl(self):
         self.reset_daily_counts()
         today = now_indian().date()
-        has_open = any(p.get("status") == "OPEN" for p in self.positions.values())
-        if should_auto_close() and has_open:
-            self.auto_close_all_positions()
-            return
-
         for symbol, pos in list(self.positions.items()):
             if pos.get("status") != "OPEN":
                 continue
             try:
                 ts = pos.get("timestamp")
-                if ts is not None and ts.date() < today:
-                    self._close_stale_position(symbol, pos)   # intraday trade left open from a previous day
+                if should_auto_close() or (ts is not None and ts.date() < today):
+                    self._settle_position(symbol, pos)     # square-off, or left open from an earlier day
                     continue
                 data = self.data_manager.get_stock_data(symbol, "5m")
                 if data is None or len(data) == 0 or bool(getattr(data, "attrs", {}).get("is_demo", False)):
@@ -3401,105 +3376,91 @@ class MultiStrategyIntradayTrader:
                     ex_price, reason, ex_time = res
                     self.close_position(symbol, exit_price=ex_price, reason=reason, exit_time=ex_time)
                     continue
-            except Exception:
+            except Exception as e:
+                logger.error(f"position update failed for {symbol}: {e}")
                 continue
 
     def _manage_position(self, pos, data, last_price):
-        """Replay the 5m bars since entry and apply, in order: stop, target, time stop, then move the stop
-        (breakeven at +BREAKEVEN_AT_R, trailing from +TRAIL_START_R). Returns (exit_price, reason, exit_time) or None.
-        The replay always starts from the ORIGINAL stop (pos['orig_stop']), so it gives the same answer on every
-        refresh and after a page reload. pos['stop_loss'] is kept equal to the current (possibly moved) stop."""
+        """Apply the shared exit rules (replay_exits) to the 5m bars since entry.
+        Returns (exit_price, reason, exit_time) or None. The replay always starts from the ORIGINAL stop
+        (pos['orig_stop']), so it gives the same answer on every refresh and after a page reload.
+        pos['stop_loss'] is kept equal to the current (possibly moved) stop."""
         action, entry = pos["action"], float(pos["entry_price"])
-        orig = pos.setdefault("orig_stop", pos.get("stop_loss"))
+        orig = pos.get("orig_stop") or pos.get("initial_stop") or pos.get("stop_loss")
+        pos["orig_stop"] = orig
         tg = pos.get("target")
         ts = pos.get("timestamp")
-        buy = action == "BUY"
-        R = abs(entry - orig) if orig else 0.0
-        stop = orig
-        best = entry
-        now = now_indian()
-        hold_limit = ts + timedelta(minutes=MAX_HOLD_MINUTES) if ts is not None else None
         cmp_ts = pd.Timestamp(ts) if ts is not None else None
         if cmp_ts is not None and getattr(data.index, "tz", None) is None and cmp_ts.tzinfo:
             cmp_ts = cmp_ts.tz_localize(None)
         bars = data[data.index > cmp_ts] if cmp_ts is not None else data.iloc[0:0]
-
-        def stop_label(sp):
-            if orig is None or abs(sp - orig) < 1e-9:
-                return "STOP_LOSS"
-            return "TRAILING_STOP" if (best_fav >= TRAIL_START_R * R) else "BREAKEVEN_STOP"
-
-        best_fav = 0.0
-        for row in bars.itertuples():
-            o, h, l = float(row.Open), float(row.High), float(row.Low)
-            bdt = self._to_ist(row.Index)
-            if bdt is not None and hold_limit is not None and bdt >= hold_limit:
-                pos["stop_loss"] = stop
-                return o, "TIME_STOP", bdt
-            end = min(bdt + timedelta(minutes=5), now) if bdt is not None else None
-            if buy:
-                if stop is not None and l <= stop:
-                    pos["stop_loss"] = stop
-                    return min(stop, o), stop_label(stop), end
-                if tg is not None and h >= tg:
-                    return tg, "TARGET", end
-                best = max(best, h)
-                best_fav = best - entry
-            else:
-                if stop is not None and h >= stop:
-                    pos["stop_loss"] = stop
-                    return max(stop, o), stop_label(stop), end
-                if tg is not None and l <= tg:
-                    return tg, "TARGET", end
-                best = min(best, l)
-                best_fav = entry - best
-            if R > 0:
-                new = None
-                if best_fav >= TRAIL_START_R * R:
-                    new = best - TRAIL_DISTANCE_R * R if buy else best + TRAIL_DISTANCE_R * R
-                elif best_fav >= BREAKEVEN_AT_R * R:
-                    new = entry + BREAKEVEN_LOCK_R * R if buy else entry - BREAKEVEN_LOCK_R * R
-                if new is not None:
-                    new = round(new, 2)
-                    stop = max(stop, new) if buy else min(stop, new)
-        if stop is not None:
-            pos["stop_loss"] = stop
-        pos["best_move_r"] = round(best_fav / R, 2) if R > 0 else 0.0
+        rows = ((self._to_ist(r.Index), float(r.Open), float(r.High), float(r.Low)) for r in bars.itertuples())
+        res = replay_exits(action, entry, orig, tg, int(pos["quantity"]), ts, rows, bar_minutes=5, now=now_indian())
+        if res["stop"] is not None:
+            pos["stop_loss"] = res["stop"]
+        pos["best_move_r"] = res["best_r"]
+        if res["exit"] is not None:
+            return res["exit"]
         # no complete bar after entry yet (or stale data): fall back to the last price
         if not len(bars):
+            buy, stop = action == "BUY", pos.get("stop_loss")
             if stop is not None and ((buy and last_price <= stop) or (not buy and last_price >= stop)):
-                return last_price, stop_label(stop), None
+                return last_price, "STOP_LOSS", None
             if tg is not None and ((buy and last_price >= tg) or (not buy and last_price <= tg)):
                 return tg, "TARGET", None
         return None
 
-    def _close_stale_position(self, symbol, pos):
-        """Close a position opened on an earlier day at that day's last traded price."""
-        ts = pos.get("timestamp")
-        try:
-            d = self.data_manager.get_stock_data(symbol, "15m")
+    def _day_candles(self, symbol, day):
+        """That day's real candles that started before the square-off time: 5m if available, else 15m."""
+        best = None
+        for interval in ("5m", "15m"):
+            d = self.data_manager.get_stock_data(symbol, interval)
             if d is None or len(d) == 0 or bool(getattr(d, "attrs", {}).get("is_demo", False)):
-                return
-            day_mask = np.array([x.date() == ts.date() for x in d.index])
-            day = d[day_mask]
-            if len(day) == 0:
-                return
-            price = float(day["Close"].iloc[-1])
-            eod = IND_TZ.localize(datetime.combine(ts.date(), dt_time(15, 10)))
-            self.close_position(symbol, exit_price=price, reason="EOD_AUTO_CLOSE (app was closed)", exit_time=eod)
-        except Exception as e:
-            logger.error(f"stale close failed for {symbol}: {e}")
+                continue
+            times = [self._to_ist(i) for i in d.index]
+            bars = d[np.array([t.date() == day and t.time() < SQUARE_OFF_TIME for t in times])]
+            if len(bars):
+                if self._to_ist(bars.index[-1]).time() >= dt_time(15, 0):
+                    return bars
+                best = best if best is not None else bars
+        return best
+
+    def _settle_position(self, symbol, pos):
+        """Square off an intraday position from that day's real candles: first apply any stop / target / time stop
+        that happened, otherwise exit at the last price before 15:10. A price is never invented: with no usable
+        candles the position stays open and is flagged on the dashboard."""
+        ts = pos.get("timestamp") or now_indian()
+        day = ts.date()
+        bars = self._day_candles(symbol, day)
+        if bars is None:
+            self.unpriced[symbol] = f"no real candles for {day:%d %b}"
+            return False
+        last = float(bars["Close"].iloc[-1])
+        hit = self._manage_position(pos, bars, last)
+        if hit is not None and hit[2] is not None:
+            price, reason, when = hit
+        elif self._to_ist(bars.index[-1]).time() >= dt_time(15, 0):
+            price, reason = last, "EOD_AUTO_CLOSE"
+            if day < now_indian().date():
+                reason = "EOD_AUTO_CLOSE (app was closed)"
+            when = max(ts, IND_TZ.localize(datetime.combine(day, SQUARE_OFF_TIME)))
+        else:
+            self.unpriced[symbol] = f"candles for {day:%d %b} stop at {self._to_ist(bars.index[-1]):%H:%M}"
+            return False
+        return self.close_position(symbol, exit_price=price, reason=reason, exit_time=when)[0]
 
     def auto_close_all_positions(self):
-        for sym in list(self.positions.keys()):
-            self.close_position(sym, reason="EOD_AUTO_CLOSE")
+        for sym, pos in list(self.positions.items()):
+            self._settle_position(sym, pos)
 
     def close_position(self, symbol, exit_price=None, reason="MANUAL", exit_time=None):
         if symbol not in self.positions:
             return False, "Position not found"
         pos = self.positions[symbol]
         if exit_price is None:
-            exit_price = self._live_close(symbol) or pos.get("current_price") or pos["entry_price"]
+            exit_price = self._live_close(symbol)
+            if exit_price is None:
+                return False, f"No real price for {symbol}: position kept open"
         exit_price = float(exit_price)
         exit_dt = exit_time or now_indian()
 
@@ -3516,12 +3477,14 @@ class MultiStrategyIntradayTrader:
         pos["exit_time"] = exit_dt
         pos["exit_time_str"] = exit_dt.strftime("%H:%M:%S")
         pos["exit_reason"] = reason
+        econ = trade_economics(pos)
+        pos["charges"] = round(econ["charges"], 2)
 
         strategy = pos.get("strategy")
         if strategy and strategy in self.strategy_performance:
-            if pnl > 0:
+            if econ["net"] > 0:
                 self.strategy_performance[strategy]["wins"] += 1
-            self.strategy_performance[strategy]["pnl"] += pnl
+            self.strategy_performance[strategy]["pnl"] += econ["net"]
 
         # Persist the result (updates the row that was written when the trade opened)
         try:
@@ -3529,11 +3492,10 @@ class MultiStrategyIntradayTrader:
         except Exception as e:
             logger.error(f"Failed to update trade in database: {e}")
 
-        try:
-            del self.positions[symbol]
-        except Exception:
-            pass
-        return True, f"Closed {symbol} @ ₹{exit_price:.2f} | P&L: ₹{pnl:+.2f} ({reason})"
+        self.positions.pop(symbol, None)
+        self.unpriced.pop(symbol, None)
+        return True, (f"Closed {symbol} @ ₹{exit_price:.2f} | Net P&L: ₹{econ['net']:+.2f} "
+                      f"(gross ₹{pnl:+.2f}, charges ₹{econ['charges']:.2f}) ({reason})")
 
     # ------------------------------------------------------------------ persistence helpers
     def _save_trade(self, pos, status="OPEN", exit_price=None, pnl=None, exit_time=None, exit_reason=None):
@@ -3542,7 +3504,7 @@ class MultiStrategyIntradayTrader:
             return False
         m = pos.get("meta") or {}
         ts = pos.get("timestamp")
-        return db.upsert_trade({
+        row = {
             "trade_id": pos["trade_id"], "symbol": pos["symbol"], "action": pos["action"],
             "quantity": int(pos["quantity"]), "entry_price": float(pos["entry_price"]),
             "exit_price": exit_price, "stop_loss": pos.get("stop_loss"), "target": pos.get("target"),
@@ -3554,7 +3516,11 @@ class MultiStrategyIntradayTrader:
             "signal_score": m.get("signal_score"), "rsi": m.get("rsi"), "volume_ratio": m.get("volume_ratio"),
             "data_source": m.get("data_source"), "universe": m.get("universe"),
             "trade_date": ts.strftime("%Y-%m-%d") if ts is not None else None,
-        })
+            "initial_stop": pos.get("initial_stop"), "charges": pos.get("charges"),
+            "signal_candle": m.get("signal_candle"),
+        }
+        row.update({k: m.get(k) for k in CONTEXT_FIELDS})
+        return db.upsert_trade(row)
 
     @staticmethod
     def _to_ist(v):
@@ -3608,8 +3574,15 @@ class MultiStrategyIntradayTrader:
                 "exit_reason": r.get("exit_reason"),
                 "meta": {k: _f(r.get(k)) for k in ("confidence", "quality_score", "risk_reward", "signal_score", "rsi", "volume_ratio")},
             }
-            rec["meta"]["data_source"] = r.get("data_source")
-            rec["meta"]["universe"] = r.get("universe")
+            for k in ("data_source", "universe", "signal_candle", "prev_day_zone"):
+                v = r.get(k)
+                rec["meta"][k] = v if isinstance(v, str) else None
+            for k in ("rel_strength", "tod_volume", "cost_risk_pct", "india_vix"):
+                rec["meta"][k] = _f(r.get(k))
+            rec["initial_stop"] = _f(r.get("initial_stop"))
+            if rec["initial_stop"]:
+                rec["orig_stop"] = rec["initial_stop"]
+            rec["charges"] = _f(r.get("charges"))
             if status == "CLOSED":
                 et = self._to_ist(r.get("exit_time"))
                 rec["exit_price"] = _f(r.get("exit_price")) or entry
@@ -3630,8 +3603,9 @@ class MultiStrategyIntradayTrader:
                 sp = self.strategy_performance[strat]
                 sp["trades"] += 1
                 if status == "CLOSED":
-                    sp["pnl"] += pnl
-                    if pnl > 0:
+                    net = trade_economics(rec)["net"]
+                    sp["pnl"] += net
+                    if net > 0:
                         sp["wins"] += 1
             if ts.date() == today:
                 self.daily_trades += 1
@@ -4017,7 +3991,7 @@ class MultiStrategyIntradayTrader:
             return signals
 
     def record_rsi_extreme(self, symbol, data):
-        """If the latest 15m RSI is below RSI_OVERSOLD_LEVEL / above RSI_OVERBOUGHT_LEVEL, add or update today's entry
+        """If the RSI of the last CLOSED 15m candle is below RSI_OVERSOLD_LEVEL / above RSI_OVERBOUGHT_LEVEL, add or update today's entry
         (first-seen time/price/RSI, most extreme RSI, latest time/price/RSI, number of scans it was seen in)."""
         rsi_val = float(data["RSI14"].iloc[-1])
         if rsi_val != rsi_val:
@@ -4029,7 +4003,7 @@ class MultiStrategyIntradayTrader:
         else:
             return False
         now = now_indian()
-        price = float(data["Close"].iloc[-1])
+        price = float(data.attrs.get("last_price") or data["Close"].iloc[-1])    # latest price when seen
         vr = None
         try:
             vol = data["Volume"].astype(float)
@@ -4106,6 +4080,11 @@ class MultiStrategyIntradayTrader:
         
         # Get market regime for context
         market_regime = self.data_manager.get_market_regime()
+        nifty = self.data_manager.get_index_snapshot("^NSEI") or {}
+        vix = (self.data_manager.get_index_snapshot("^INDIAVIX") or {}).get("last")
+        vix = round(vix, 2) if vix else None
+        rejected_rows = []          # saved to the signal log at the end of the pass
+        latest_candle = None
         self.scan_total = len(stocks_to_scan)
         _chunk_note = f" | This pass: **{start_idx + 1}+** of {len(stocks_to_scan)}" if (start_idx or time_budget) else ""
         st.info(f"📊 Current Market Regime: **{market_regime}** | Universe: **{universe}** | Stocks to scan: **{len(stocks_to_scan)}**{_chunk_note} | High Accuracy: **{'ON' if use_high_accuracy else 'OFF'}**")
@@ -4122,8 +4101,8 @@ class MultiStrategyIntradayTrader:
                 status_text.text(f"Scanning {symbol} ({idx+1}/{len(stocks_to_scan)})")
                 progress_bar.progress((idx + 1) / len(stocks_to_scan))
                 
-                # Get stock data
-                data = self.data_manager.get_stock_data(symbol, "15m")
+                # Closed 15m candles only (attrs["last_price"] holds the latest price)
+                data = self.data_manager.get_signal_data(symbol)
                 if data is None or len(data) < 30:
                     diag["no/short data"] += 1
                     continue
@@ -4132,6 +4111,14 @@ class MultiStrategyIntradayTrader:
                     diag["skipped: no live data"] += 1
                     failed_symbols.append(symbol)
                     continue
+                candle_time = data.attrs.get("candle_time")
+                if candle_time is not None:
+                    age = (now_indian() - candle_time).total_seconds() / 60 - 15
+                    if market_open() and age > MAX_CANDLE_AGE_MIN:
+                        diag["skipped: stale candles"] += 1
+                        failed_symbols.append(symbol)
+                        continue
+                    latest_candle = max(latest_candle or candle_time, candle_time)
                 diag["symbols scanned"] += 1
                 diag[f"data source: {getattr(data, 'attrs', {}).get('source', '?')}"] += 1
 
@@ -4142,14 +4129,32 @@ class MultiStrategyIntradayTrader:
                 except Exception as _re:
                     logger.error(f"RSI extreme logging failed for {symbol}: {_re}")
                 
+                found = []
                 # Generate high accuracy signals when enabled
                 if use_high_accuracy:
-                    high_acc_signals = self.generate_high_accuracy_signals(symbol, data)
-                    signals.extend(high_acc_signals)
-                
+                    found.extend(self.generate_high_accuracy_signals(symbol, data))
+
                 # Generate standard strategy signals
-                standard_signals = self.generate_strategy_signals(symbol, data)
-                signals.extend(standard_signals)
+                found.extend(self.generate_strategy_signals(symbol, data))
+
+                # Strategies decided on the closed candle; the entry is the latest price (same stop/target distance)
+                last_price = float(data.attrs.get("last_price") or data["Close"].iloc[-1])
+                for s in found:
+                    candle_close = s["entry"]
+                    distance = abs(candle_close - s["stop_loss"])
+                    drift = abs(last_price - candle_close) / distance if distance > 0 else 0.0
+                    shift = last_price - candle_close
+                    s.update(entry=last_price, current_price=last_price, signal_close=candle_close,
+                             stop_loss=round(s["stop_loss"] + shift, 2), target=round(s["target"] + shift, 2),
+                             signal_candle=None if candle_time is None else candle_time.strftime("%Y-%m-%d %H:%M"))
+                    s.update(signal_context(s, data, nifty.get("change_pct"), vix, self.risk_per_trade))
+                    if drift > MAX_SIGNAL_DRIFT_R:
+                        diag["price already moved from signal candle"] += 1
+                        rejected_rows.append(self._signal_row(
+                            s, "REJECTED", "price already moved from the signal candle",
+                            f"{drift:.2f}R: candle close {candle_close:.2f}, now {last_price:.2f}"))
+                    else:
+                        signals.append(s)
                     
             except Exception as e:
                 logger.error(f"Error scanning {symbol}: {e}")
@@ -4164,15 +4169,25 @@ class MultiStrategyIntradayTrader:
         diag["raw signals from strategies"] = len(signals)
         diag["stocks covered in this pass"] = (self.scan_next_idx if self.scan_next_idx is not None else len(stocks_to_scan)) - start_idx
         # Filter signals based on confidence and score
-        signals = [s for s in signals if s.get("confidence", 0) >= min_confidence and s.get("score", 0) >= min_score]
+        kept = []
+        for s in signals:
+            if s.get("confidence", 0) >= min_confidence and s.get("score", 0) >= min_score:
+                kept.append(s)
+            else:
+                rejected_rows.append(self._signal_row(s, "REJECTED", "below minimum confidence / score"))
+        signals = kept
         diag["after min confidence/score"] = len(signals)
         
         # Apply high-quality filtering (sidebar toggles are now actually wired in)
         if len(signals) > 0 and apply_filter:
-            filtered_signals = self.data_manager.filter_high_quality_signals(signals, require_adx=require_adx, diag=reject_reasons)
+            dropped = []
+            filtered_signals = self.data_manager.filter_high_quality_signals(signals, require_adx=require_adx,
+                                                                             diag=reject_reasons, rejected=dropped)
+            rejected_rows.extend(self._signal_row(s, "REJECTED", f"quality filter: {why}") for s, why in dropped)
             st.info(f"📊 Filtered {len(signals)} → {len(filtered_signals)} high-quality signals")
             signals = filtered_signals
         diag["final signals"] = len(signals)
+        self.log_signal_rows(rejected_rows)
         km = self.data_manager.kite_manager
         failed_detail = []
         for sym in failed_symbols[:12]:
@@ -4190,6 +4205,7 @@ class MultiStrategyIntradayTrader:
             "kite_error_samples": list(km.error_samples),
             "yahoo_ok": bool(YF_LIVE_DATA_OK),
             "data_mode": self.data_manager._data_mode(),
+            "latest_candle": None if latest_candle is None else latest_candle.strftime("%d %b %H:%M"),
         }
         
         # Sort by score and confidence
@@ -4207,99 +4223,71 @@ class MultiStrategyIntradayTrader:
           remaining daily trade slots are filled in that order."""
         executed = []
         min_quality = AUTO_EXEC_MIN_QUALITY if min_quality is None else min_quality
-        
-        if not self.can_auto_trade():
-            st.warning(f"⚠️ Cannot auto-trade. Daily trades: {self.daily_trades}/{MAX_DAILY_TRADES}, Open positions: "
-                       f"{self.open_count()}/{MAX_OPEN_POSITIONS}, Inside 9:30-15:00 window: {in_trading_window()}")
-            return executed
 
         eligible = [x for x in signals if (x.get("quality_score") or 0) >= min_quality]
         eligible.sort(key=lambda x: ((x.get("quality_score") or 0), (x.get("confidence") or 0), (x.get("score") or 0)), reverse=True)
-        below = len(signals) - len(eligible)
+        below = [x for x in signals if (x.get("quality_score") or 0) < min_quality]
+        log_rows = [self._signal_row(x, "REJECTED", f"quality below {min_quality}") for x in below]
+
+        blocked = self.entry_block_reason()
+        if blocked:
+            log_rows += [self._signal_row(x, "REJECTED", blocked) for x in eligible]
+            self.log_signal_rows(log_rows)
+            st.warning(f"⚠️ No new entries: {blocked}")
+            return executed
+
         st.info(f"🚀 Auto-execution: {len(eligible)} of {len(signals)} signals meet quality ≥ {min_quality}"
-                f"{f' ({below} below the gate were ignored)' if below else ''}. Placing the best first.")
-        
-        already_open = 0
+                f"{f' ({len(below)} below the gate were ignored)' if below else ''}. Placing the best first.")
+
         new_scan = {"total": 0, "BUY": 0, "SELL": 0}
         held_back = {}
+
+        def hold(signal, reason, detail=""):
+            held_back[reason] = held_back.get(reason, 0) + 1
+            log_rows.append(self._signal_row(signal, "REJECTED", reason, detail))
+
         for signal in eligible:
-            if not self.can_auto_trade():
-                st.warning("Auto-trade limit reached (daily cap or open-position cap)")
-                break
-                
+            blocked = self.entry_block_reason()
+            if blocked:
+                hold(signal, blocked)
+                continue
             if signal["symbol"] in self.positions:
-                already_open += 1
-                continue  # Skip if already in position
-
-            _why = self.entry_limit_reason(signal, new_scan)
-            if _why:
-                held_back[_why] = held_back.get(_why, 0) + 1
+                hold(signal, "already holding this stock")
                 continue
-
+            why = self.entry_limit_reason(signal, new_scan)
+            if why:
+                hold(signal, why)
+                continue
             if signal.get("is_demo"):
-                st.warning(f"⛔ Skipping {signal['symbol']} — signal was generated from synthetic/demo data (live feed unavailable), refusing to auto-trade it")
+                hold(signal, "synthetic/demo data (live feed unavailable)")
                 continue
-                
-            # Risk-based position sizing (falls back to Kelly only if no stop_loss)
-            try:
-                data = self.data_manager.get_stock_data(signal["symbol"], "15m")
-                atr = data["ATR"].iloc[-1] if "ATR" in data.columns else signal["entry"] * 0.01
-            except:
-                atr = signal["entry"] * 0.01
-                
-            optimal_qty = self.data_manager.calculate_optimal_position_size(
-                signal["symbol"], 
-                signal.get("win_probability", 0.75),
-                signal.get("risk_reward", 2.0),
-                self.cash,
-                signal["entry"],
-                atr,
-                stop_loss=signal.get("stop_loss")
-            )
-            
-            # gross exposure cap: shrink to fit, skip if less than half of the planned size would fit
-            if optimal_qty > 0:
-                _fit = self.exposure_room_qty(signal["entry"])
-                if _fit < optimal_qty:
-                    if _fit >= max(1, optimal_qty // 2):
-                        optimal_qty = _fit
-                    else:
-                        held_back[f"gross exposure cap {int(MAX_GROSS_EXPOSURE*100)}% of capital"] = held_back.get(f"gross exposure cap {int(MAX_GROSS_EXPOSURE*100)}% of capital", 0) + 1
-                        continue
-            if optimal_qty > 0:
-                success, msg = self.execute_trade(
-                    symbol=signal["symbol"],
-                    action=signal["action"],
-                    quantity=optimal_qty,
-                    price=signal["entry"],
-                    stop_loss=signal.get("stop_loss"),
-                    target=signal.get("target"),
-                    win_probability=signal.get("win_probability", 0.75),
-                    auto_trade=True,
-                    strategy=signal.get("strategy"),
-                    is_demo_data=signal.get("is_demo", False),
-                    meta={
-                        "confidence": signal.get("confidence"), "quality_score": signal.get("quality_score"),
-                        "risk_reward": signal.get("risk_reward"), "signal_score": signal.get("score"),
-                        "rsi": signal.get("rsi"), "volume_ratio": signal.get("volume_ratio"),
-                        "data_source": signal.get("data_source"),
-                        "universe": st.session_state.get("universe_select"),
-                    }
-                )
-                if success:
-                    executed.append(msg)
-                    new_scan["total"] += 1
-                    new_scan[signal["action"]] = new_scan.get(signal["action"], 0) + 1
-                    st.toast(f"✅ Auto-executed: {msg}", icon="🚀")
-                else:
-                    st.toast(f"❌ Auto-execution failed: {msg}", icon="⚠️")
+            # a full scan takes minutes: confirm the price again before entering
+            why, detail, fresh = self.refresh_signal(signal)
+            if why:
+                hold(signal, why, detail)
+                continue
+            planned = planned_quantity(fresh["entry"], fresh["stop_loss"], self.risk_per_trade, self.initial_capital)
+            qty, limit_name = self.max_quantity(fresh["action"], fresh["entry"], fresh["stop_loss"])
+            if qty < 1 or qty < int(planned * MIN_SIZE_FRACTION):
+                hold(fresh, f"not enough room: {limit_name}", f"allowed {qty} of planned {planned}")
+                continue
+            success, msg = self.execute_trade(
+                symbol=fresh["symbol"], action=fresh["action"], quantity=qty, price=fresh["entry"],
+                stop_loss=fresh.get("stop_loss"), target=fresh.get("target"),
+                win_probability=fresh.get("win_probability", 0.75), auto_trade=True,
+                strategy=fresh.get("strategy"), is_demo_data=fresh.get("is_demo", False), meta=self.signal_meta(fresh))
+            if success:
+                executed.append(msg)
+                new_scan["total"] += 1
+                new_scan[fresh["action"]] = new_scan.get(fresh["action"], 0) + 1
+                log_rows.append(self._signal_row(fresh, "TRADED", "entered", msg))
+                st.toast(f"✅ Auto-executed: {msg}", icon="🚀")
             else:
-                st.info(f"Skipping {signal['symbol']} - position size calculation failed")
-        
-        if already_open:
-            st.caption(f"{already_open} eligible signals skipped because the stock already has an open position.")
+                hold(fresh, msg)
+
+        self.log_signal_rows(log_rows)
         if held_back:
-            st.caption("Held back by entry limits: " + "; ".join(f"{k} ({v})" for k, v in held_back.items()))
+            st.caption("Not entered: " + "; ".join(f"{k} ({v})" for k, v in held_back.items()))
         self.last_auto_execution_time = time.time()
         return executed
 
@@ -4530,6 +4518,462 @@ def create_kite_live_charts():
             st.error(f"Error loading historical data: {e}")
 
 # Enhanced Initialization with Error Handling
+# ============================================================================
+# TERMINAL DASHBOARD
+# ============================================================================
+TERMINAL_CSS = """
+<style>
+.term{--bg:#10141b;--head:#161c26;--line:#28303d;--ink:#e6e9ee;--mute:#93a0b4;--up:#4cc95a;--dn:#ff7b7c;--warn:#fbb315;--accent:#6aabf1;
+  color:var(--ink);font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace;font-variant-numeric:tabular-nums;}
+.term .up{color:var(--up)} .term .dn{color:var(--dn)} .term .warn{color:var(--warn)} .term .mute{color:var(--mute)}
+.t-strip{display:flex;flex-wrap:wrap;background:#0b0e13;border:1px solid var(--line);border-radius:6px;margin-bottom:6px}
+.t-strip>div{padding:6px 10px;border-right:1px solid var(--line);flex:1 0 auto}
+.t-strip>div.brand{color:var(--warn);font-weight:700;letter-spacing:1px;display:flex;align-items:center}
+.t-k{font-size:10px;letter-spacing:.08em;text-transform:uppercase;color:var(--mute)}
+.t-v{font-size:14px;font-weight:600;white-space:nowrap}
+.t-tiles{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:6px;margin-bottom:8px}
+@media (min-width:1500px){.t-tiles{grid-template-columns:repeat(8,minmax(0,1fr))}}
+@media (max-width:700px){.t-tiles{grid-template-columns:repeat(2,minmax(0,1fr))}}
+.t-tile{background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:8px 12px}
+.t-tile .big{font-size:22px;font-weight:700;line-height:1.35}
+.t-tile .sub{font-size:11px;color:var(--mute)}
+.t-panel{background:var(--bg);border:1px solid var(--line);border-radius:6px;margin-bottom:8px;overflow:hidden}
+.t-head{background:var(--head);border-bottom:1px solid var(--line);padding:5px 12px;font-size:11px;font-weight:700;letter-spacing:.1em;
+  text-transform:uppercase;color:var(--accent);display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.t-head span{color:var(--mute);font-weight:400;letter-spacing:0;text-transform:none}
+.t-scroll{overflow:auto;max-height:460px}
+.term table{width:100%;border-collapse:collapse;font-size:12px;margin:0}
+.term th{position:sticky;top:0;background:var(--bg);color:var(--mute);font-weight:500;text-align:left;padding:5px 10px;
+  border:0;border-bottom:1px solid var(--line);white-space:nowrap}
+.term td{padding:4px 10px;border:0;border-bottom:1px solid #1c232e;white-space:nowrap;text-align:left}
+.term th.n,.term td.n{text-align:right}
+.term table.wrap td,.term table.wrap th{white-space:normal}
+.term table.wrap td.n{white-space:nowrap}
+@media (max-width:700px){.term table.wrap td.n{white-space:normal}}
+.term tr:hover td{background:#18202b}
+.t-empty{padding:10px 12px;font-size:12px;color:var(--mute)}
+.t-meter{height:8px;background:#222a36;border-radius:4px;overflow:hidden;margin:2px 12px 8px}
+.t-meter i{display:block;height:100%}
+.t-alert{border:1px solid var(--line);border-left:4px solid var(--warn);background:var(--bg);border-radius:4px;padding:7px 12px;
+  margin-bottom:6px;font-size:12px}
+.t-alert.bad{border-left-color:#dc3c3d}
+</style>
+"""
+
+
+def _esc(v):
+    return html.escape(str(v))
+
+
+def _blank(v):
+    return v is None or (isinstance(v, float) and v != v)
+
+
+def _money(v, signed=True):
+    if _blank(v):
+        return "-"
+    sign = ("+" if v > 0.5 else "−" if v < -0.5 else "") if signed else ("−" if v < -0.5 else "")
+    return f"{sign}₹{abs(v):,.0f}"
+
+
+def _val(v, spec="{:.2f}"):
+    return "-" if _blank(v) else spec.format(v)
+
+
+def _tone(v):
+    if _blank(v) or abs(v) < 1e-9:
+        return ""
+    return "up" if v > 0 else "dn"
+
+
+def term_table(headers, rows, empty="Nothing yet.", wrap=False):
+    """headers: labels, a leading '>' right-aligns the column. rows: lists of text or (text, tone)."""
+    if not rows:
+        return f"<div class='t-empty'>{_esc(empty)}</div>"
+    numeric = [h.startswith(">") for h in headers]
+    head = "".join(f"<th class='{'n' if n else ''}'>{_esc(h.lstrip('>'))}</th>" for h, n in zip(headers, numeric))
+    body = []
+    for row in rows:
+        cells = []
+        for value, n in zip(row, numeric):
+            text_, tone = value if isinstance(value, tuple) else (value, "")
+            cls = " ".join(c for c in ("n" if n else "", tone) if c)
+            cells.append(f"<td class='{cls}'>{_esc(text_)}</td>")
+        body.append("<tr>" + "".join(cells) + "</tr>")
+    css = " class='wrap'" if wrap else ""
+    return f"<div class='t-scroll'><table{css}><thead><tr>{head}</tr></thead><tbody>{''.join(body)}</tbody></table></div>"
+
+
+def term_panel(title, body, note=""):
+    return (f"<div class='term'><div class='t-panel'><div class='t-head'>{_esc(title)}<span>{_esc(note)}</span></div>"
+            f"{body}</div></div>")
+
+
+def _term_html(markup):
+    st.markdown(markup, unsafe_allow_html=True)
+
+
+def closed_trades_frame(trades):
+    """Closed trades with results after estimated charges (input: trade dicts from the trader or the journal)."""
+    rows = []
+    for t in trades:
+        if str(t.get("status", "")).upper() != "CLOSED":
+            continue
+        e = trade_economics(t)
+        m = t.get("meta") or t
+        entry_time, exit_time = t.get("timestamp"), t.get("exit_time")
+        rows.append({
+            "symbol": str(t.get("symbol", "")).replace(".NS", ""), "action": t.get("action"),
+            "qty": t.get("quantity"), "entry": t.get("entry_price"), "exit": t.get("exit_price"),
+            "entry_time": entry_time, "exit_time": exit_time,
+            "date": None if exit_time is None else exit_time.date(),
+            "hour": "-" if entry_time is None else f"{entry_time.hour:02d}:00",
+            "strategy": t.get("strategy") or "Manual", "exit_reason": t.get("exit_reason") or "n/a",
+            "gross": e["gross"], "charges": e["charges"], "net": e["net"], "risk": e["risk"], "r": e["r"],
+            "held": None if entry_time is None or exit_time is None else (exit_time - entry_time).total_seconds() / 60,
+            **{k: m.get(k) for k in CONTEXT_FIELDS},
+        })
+    frame = pd.DataFrame(rows)
+    if len(frame):
+        frame = frame.sort_values("exit_time", na_position="first").reset_index(drop=True)
+    return frame
+
+
+def breakdown(frame, key):
+    if frame is None or not len(frame):
+        return []
+    rows = []
+    for name, g in frame.groupby(key):
+        rows.append({"name": name, "trades": len(g), "wins": int((g["net"] > 0).sum()), "gross": g["gross"].sum(),
+                     "charges": g["charges"].sum(), "net": g["net"].sum(), "r": g["r"].sum(min_count=1),
+                     "avg_r": g["r"].mean()})
+    return sorted(rows, key=lambda x: -x["net"])
+
+
+def max_drawdown(net_values):
+    """Largest fall of cumulative net P&L from its highest point (starting from zero)."""
+    peak = running = worst = 0.0
+    for v in net_values:
+        running += v
+        peak = max(peak, running)
+        worst = min(worst, running - peak)
+    return worst
+
+
+def _breakdown_panel(title, frame, key, label):
+    rows = [[b["name"], str(b["trades"]), f"{b['wins']}/{b['trades']}", (_money(b["gross"]), _tone(b["gross"])),
+             _money(b["charges"], signed=False), (_money(b["net"]), _tone(b["net"])),
+             (_val(b["r"], "{:+.2f}"), _tone(b["r"])), (_val(b["avg_r"], "{:+.2f}"), _tone(b["avg_r"]))]
+            for b in breakdown(frame, key)]
+    _term_html(term_panel(title, term_table([label, ">Trades", ">Net wins", ">Gross", ">Charges", ">Net", ">Net R", ">Avg R"], rows,
+                                       "No closed trades in this period.")))
+
+
+def filter_lab_rows(frame):
+    """Record-only measurements split into buckets, to see (later, with enough trades) which ones matter."""
+    if frame is None or not len(frame):
+        return []
+    f = frame.copy()
+    direction = np.where(f["action"] == "BUY", 1.0, -1.0)
+    rs = pd.to_numeric(f["rel_strength"], errors="coerce") * direction
+    num = {k: pd.to_numeric(f[k], errors="coerce") for k in ("tod_volume", "cost_risk_pct", "india_vix")}
+
+    def cut(values, edges, labels):
+        return pd.cut(values, [-np.inf] + edges + [np.inf], labels=labels, right=False).astype(object)
+
+    zone = f["prev_day_zone"].where(f["prev_day_zone"].isna(), f["action"].astype(str) + " " + f["prev_day_zone"].astype(str))
+    groups = [
+        ("Strength vs Nifty (in trade direction)", cut(rs, [-0.5, 0.5], ["against by 0.5%+", "within 0.5%", "with by 0.5%+"])),
+        ("Previous day's levels", zone),
+        ("Volume vs same time of day", cut(num["tod_volume"], [1.0, 2.0], ["below 1x", "1x to 2x", "2x or more"])),
+        ("Charges as share of risk", cut(num["cost_risk_pct"], [10, 15], ["under 10%", "10% to 15%", "15% or more"])),
+        ("India VIX", cut(num["india_vix"], [12, 16], ["under 12", "12 to 16", "16 or more"])),
+    ]
+    out = []
+    for title, bucket in groups:
+        for name, g in f.assign(bucket=bucket).dropna(subset=["bucket"]).groupby("bucket"):
+            out.append({"measure": title, "bucket": name, "trades": len(g), "win": (g["net"] > 0).mean(),
+                        "net": g["net"].sum(), "avg_r": g["r"].mean()})
+    return out
+
+
+def render_status_strip(trader):
+    dm = trader.data_manager
+    now = now_indian()
+    items = []
+    for label, symbol in (("NIFTY 50", "^NSEI"), ("BANK NIFTY", "^NSEBANK"), ("INDIA VIX", "^INDIAVIX")):
+        snap = dm.get_index_snapshot(symbol)
+        if snap:
+            chg = snap["change_pct"]
+            old = "" if snap["date"] == now.date() else f" ({snap['date']:%d %b})"
+            value = f"{snap['last']:,.2f}"
+            extra = "" if chg is None else f" <span class='{_tone(chg)}'>{chg:+.2f}%</span>"
+            items.append((label + old, value + extra))
+        else:
+            items.append((label, "<span class='mute'>no data</span>"))
+    is_open = market_open() and now.weekday() < 5
+    items.append(("Market", "<span class='up'>OPEN</span>" if is_open else "<span class='mute'>CLOSED</span>"))
+    why = trader.entry_block_reason()
+    if not trader.auto_execution:
+        items.append(("Auto entries", "<span class='mute'>OFF</span>"))
+    elif why:
+        items.append(("Auto entries", f"<span class='warn'>PAUSED: {_esc(why)}</span>"))
+    else:
+        items.append(("Auto entries", "<span class='up'>READY</span>"))
+    km = dm.kite_manager
+    mode = dm._data_mode()
+    if km.is_authenticated and mode != "yahoo":
+        feed = "<span class='up'>KITE</span>"
+    elif mode == "kite":
+        feed = "<span class='dn'>KITE NOT LOGGED IN</span>"
+    else:
+        feed = "<span class='warn'>YAHOO</span>"
+    items.append(("Feed", feed))
+    items.append(("Regime", _esc(dm.get_market_regime())))
+    items.append(("IST", now.strftime("%d %b %H:%M:%S")))
+    cells = "".join(f"<div><div class='t-k'>{_esc(k)}</div><div class='t-v'>{v}</div></div>" for k, v in items)
+    _term_html(f"<div class='term'><div class='t-strip'><div class='brand'>RANTV TERMINAL · PAPER</div>{cells}</div></div>")
+
+
+def _alert(text_, bad=False):
+    _term_html(f"<div class='term'><div class='t-alert{' bad' if bad else ''}'>{_esc(text_)}</div></div>")
+
+
+def render_terminal_dashboard(trader):
+    stats = trader.day_stats()
+    open_pos = trader.open_positions()
+    db = trader.data_manager.database
+    now = now_indian()
+    today = now.strftime("%Y-%m-%d")
+
+    # ---------------- alerts
+    if trader.loss_limit_reason():
+        _alert(f"DAILY LOSS LIMIT REACHED ({_money(-trader.daily_loss_limit)}). No new trades today; open positions keep their stops.", True)
+    elif open_pos and stats["day_if_stopped"] <= -trader.daily_loss_limit:
+        _alert(f"If every open stop is hit, today's result would be {_money(stats['day_if_stopped'])}, past the daily loss limit.")
+    if trader.unpriced:
+        _alert("Could not square off (no real price): " +
+               "; ".join(f"{s.replace('.NS', '')}: {why}" for s, why in trader.unpriced.items()) +
+               ". These stay open until data is available, or enter the exit price below.", True)
+        for symbol in list(trader.unpriced):
+            if symbol not in trader.positions:
+                trader.unpriced.pop(symbol, None)
+                continue
+            c1, c2 = st.columns([3, 1])
+            price = c1.number_input(f"Exit price for {symbol.replace('.NS', '')} (from your broker chart)", min_value=0.0,
+                                    value=0.0, step=0.05, key=f"unpriced_{symbol}")
+            if c2.button("Close at this price", key=f"unpriced_btn_{symbol}") and price > 0:
+                opened = trader.positions[symbol]["timestamp"]
+                when = IND_TZ.localize(datetime.combine(opened.date(), SQUARE_OFF_TIME))
+                trader.close_position(symbol, exit_price=price, reason="MANUAL_PRICE", exit_time=max(opened, when))
+                st.rerun()
+
+    # ---------------- today's numbers
+    n = stats["closed"]
+    tiles = [
+        ("Day net (incl. open)", _money(stats["day_net"]), "after estimated charges", _tone(stats["day_net"])),
+        ("Realised net", _money(stats["net"]), f"{n} closed", _tone(stats["net"])),
+        ("Gross", _money(stats["gross"]), "before charges", _tone(stats["gross"])),
+        ("Charges (est.)", _money(stats["charges"], signed=False), f"{_money(stats['charges'] / n if n else 0, False)} per trade", ""),
+        ("Result in R (net)", f"{stats['r']:+.2f}R", f"{stats['r'] / n:+.2f}R per trade" if n else "no closed trades", _tone(stats["r"])),
+        ("Net wins", f"{stats['wins']}/{n}", f"{stats['wins'] / n:.0%}" if n else "-", ""),
+        ("Trades today", f"{trader.daily_trades}/{MAX_DAILY_TRADES}", f"{trader.auto_trades_count} automatic", ""),
+        ("Open now", f"{len(open_pos)}/{MAX_OPEN_POSITIONS}", f"open net {_money(stats['open_net'])}", _tone(stats["open_net"])),
+    ]
+    _term_html("<div class='term'><div class='t-tiles'>" + "".join(
+        f"<div class='t-tile'><div class='t-k'>{_esc(k)}</div><div class='big {tone}'>{_esc(v)}</div>"
+        f"<div class='sub'>{_esc(s)}</div></div>" for k, v, s, tone in tiles) + "</div></div>")
+
+    # ---------------- risk and data health
+    left, right = st.columns(2)
+    with left:
+        used = stats["loss_used"] / trader.daily_loss_limit if trader.daily_loss_limit else 0.0
+        colour = "#dc3c3d" if used >= 0.8 else "#fbb315" if used >= 0.5 else "#338ced"
+        buys = sum(1 for p in open_pos if p["action"] == "BUY")
+        equity = trader.equity()
+        charges_all = sum(trade_economics(t)["charges"] for t in trader.trade_log if t.get("status") == "CLOSED")
+        rows = [
+            ["Daily loss limit used", f"{_money(stats['loss_used'], False)} of {_money(trader.daily_loss_limit, False)} ({used:.0%})"],
+            ["Risk per trade (1R)", _money(trader.risk_per_trade, False)],
+            ["Open risk if every stop is hit", (_money(stats["open_risk"], False), "warn" if stats["open_risk"] else "")],
+            ["Day result if every stop is hit now", (_money(stats["day_if_stopped"]), _tone(stats["day_if_stopped"]))],
+            ["Open positions BUY / SELL", f"{buys}/{MAX_OPEN_PER_SIDE}  ·  {len(open_pos) - buys}/{MAX_OPEN_PER_SIDE}"],
+            ["Gross exposure", f"{_money(trader.gross_exposure(), False)} of {_money(MAX_GROSS_EXPOSURE * trader.initial_capital, False)}"],
+            ["Account value, net of est. charges", _money(equity - charges_all, False)],
+            ["Available cash (before charges)", _money(trader.cash, False)],
+        ]
+        meter = f"<div class='t-meter'><i style='width:{min(100.0, used * 100):.1f}%;background:{colour}'></i></div>"
+        _term_html(term_panel("Risk", term_table(["Measure", ">Now"], rows, wrap=True) + meter))
+    with right:
+        ls = st.session_state.get("last_scan") or {}
+        diag = ls.get("diag") or {}
+        funnel = diag.get("funnel", {})
+        scanned = funnel.get("symbols scanned", 0)
+        no_data, stale = funnel.get("skipped: no live data", 0), funnel.get("skipped: stale candles", 0)
+        sources = ", ".join(f"{k.split(': ', 1)[1]} {v}" for k, v in funnel.items() if k.startswith("data source: ")) or "-"
+        if st.session_state.get("scan_active"):
+            progress = f"running: {st.session_state.get('scan_cursor', 0)}/{getattr(trader, 'scan_total', 0)} stocks"
+        else:
+            progress = "idle"
+        errors = funnel.get("errors while scanning", 0)
+        km = trader.data_manager.kite_manager
+        rows = [
+            ["Last full scan (IST)", f"{ls['time']} · {ls.get('universe', '')}" if ls else "none in this session"],
+            ["Scanner", progress],
+            ["Stocks read / source", f"{scanned} · {sources}" if ls else "-"],
+            ["Skipped: no data / stale", (f"{no_data} / {stale}", "warn" if no_data or stale else "") if ls else "-"],
+            ["Errors while scanning", (str(errors), "dn" if errors else "") if ls else "-"],
+            ["Signals use", "closed 15m candles"],
+            ["Newest closed candle used", diag.get("latest_candle") or "-"],
+            ["Kite", ("connected", "up") if km.is_authenticated else ("not connected", "warn")],
+            ["Journal", ("saving", "up") if db.connected else ("NOT saving", "dn")],
+        ]
+        _term_html(term_panel("Data health", term_table(["Check", ">Status"], rows, wrap=True),
+                         ("failed: " + ", ".join(s.replace(".NS", "") for s in diag.get("failed_symbols", [])[:5]))
+                         if diag.get("failed_symbols") else ""))
+
+    # ---------------- open positions
+    rows = []
+    for p in open_pos:
+        last = p.get("current_price") or p["entry_price"]
+        e = trade_economics(p, exit_price=last)
+        age = (now - p["timestamp"]).total_seconds() / 60 if p.get("timestamp") else None
+        stop = p.get("stop_loss")
+        locked = trade_economics(p, exit_price=stop)["net"] if stop else None
+        rows.append([
+            p["symbol"].replace(".NS", ""), (p["action"], "up" if p["action"] == "BUY" else "dn"), str(p["quantity"]),
+            _val(p["entry_price"]), _val(last), _val(stop), _val(p.get("target")),
+            (_money(e["net"]), _tone(e["net"])), (_val(e["r"], "{:+.2f}"), _tone(e["r"])),
+            (_money(locked), _tone(locked)),
+            "-" if age is None else f"{max(0, MAX_HOLD_MINUTES - age):.0f}m", p.get("strategy") or "Manual",
+        ])
+    _term_html(term_panel("Open positions", term_table(
+        ["Symbol", "Side", ">Qty", ">Entry", ">Last", ">Stop now", ">Target", ">Net now", ">R now", ">Net if stopped",
+         ">Time stop in", "Strategy"], rows, "No open positions."), "net values include estimated round-trip charges"))
+
+    # ---------------- today's blotter
+    all_closed = closed_trades_frame(trader.trade_log)
+    todays = all_closed[all_closed["date"] == now.date()] if len(all_closed) else all_closed
+    rows = []
+    for t in (todays.iloc[::-1].to_dict("records") if len(todays) else []):
+        rows.append([
+            "-" if pd.isna(t["entry_time"]) else f"{t['entry_time']:%H:%M}",
+            "-" if pd.isna(t["exit_time"]) else f"{t['exit_time']:%H:%M}", t["symbol"],
+            (t["action"], "up" if t["action"] == "BUY" else "dn"), str(t["qty"]), _val(t["entry"]), _val(t["exit"]),
+            t["exit_reason"], (_money(t["gross"]), _tone(t["gross"])), _money(t["charges"], False),
+            (_money(t["net"]), _tone(t["net"])), (_val(t["r"], "{:+.2f}"), _tone(t["r"])), t["strategy"],
+        ])
+    _term_html(term_panel("Today's closed trades", term_table(
+        ["In", "Out", "Symbol", "Side", ">Qty", ">Entry", ">Exit", "Exit reason", ">Gross", ">Charges", ">Net", ">Net R",
+         "Strategy"], rows, "No trades closed today."), "times in IST"))
+
+    # ---------------- signal tape
+    sig = db.load_signals(today)
+    rows = []
+    if len(sig):
+        counts = sig.groupby(["status", "reason"]).size().sort_values(ascending=False)
+        count_rows = [[str(v), (status, "up" if status == "TRADED" else "warn"), reason]
+                      for (status, reason), v in counts.items()]
+        newest = sig.assign(_o=(sig["status"] != "TRADED").astype(int)).sort_values(["last_time", "_o"], ascending=[False, True])
+        for s in newest.head(60).to_dict("records"):
+            rows.append([
+                str(s["last_time"]), str(s["symbol"]).replace(".NS", ""),
+                (s["action"], "up" if s["action"] == "BUY" else "dn"),
+                (s["status"], "up" if s["status"] == "TRADED" else "warn"), s["reason"], s["detail"] or "",
+                _val(s["quality_score"], "{:.0f}"), _val(s["rel_strength"], "{:+.2f}%"), s["prev_day_zone"] or "-",
+                _val(s["tod_volume"], "{:.1f}x"), _val(s["cost_risk_pct"], "{:.0f}%"), s["strategy"], str(s["seen_count"]),
+            ])
+        c1, c2 = st.columns([2, 3])
+        with c1:
+            _term_html(term_panel("Why signals were taken or rejected", term_table(["Signals", "Outcome", "Reason"], count_rows, wrap=True),
+                             "today"))
+        with c2:
+            top = [[r[0][:5], r[1], r[2], r[3], r[6], r[4]] for r in rows]
+            _term_html(term_panel("Latest signals", term_table(["Time", "Symbol", "Side", "Outcome", ">Quality", "Reason"], top, wrap=True),
+                             f"newest {len(top)}"))
+        with st.expander("Signal tape with all recorded values"):
+            _term_html(term_panel("Signal tape", term_table(
+                ["Time", "Symbol", "Side", "Outcome", "Reason", "Detail", ">Quality", ">vs Nifty", "Prev day", ">Vol/time",
+                 ">Cost/risk", "Strategy", ">Scans"], rows)))
+            st.download_button("⬇️ Download today's signal log (CSV)", sig.to_csv(index=False).encode("utf-8"),
+                               file_name=f"signal_log_{today}.csv", mime="text/csv", key="signal_log_dl")
+    else:
+        _term_html(term_panel("Signals today", term_table([], [], "No signals logged today. They appear as the scanner runs.")))
+
+    # ---------------- performance
+    period = st.radio("Performance period", ["Today", "Last 5 trading days", "All history"], horizontal=True, key="term_period")
+    frame = all_closed
+    if len(frame):
+        if period == "Today":
+            frame = todays
+        elif period == "Last 5 trading days":
+            days = sorted(d for d in frame["date"].dropna().unique())[-5:]
+            frame = frame[frame["date"].isin(days)]
+    if len(frame):
+        wins, losses = frame[frame["net"] > 0], frame[frame["net"] <= 0]
+        gain, loss = wins["net"].sum(), -losses["net"].sum()
+        pf = f"{gain / loss:.2f}" if loss > 0 else "no losses"
+        note = (f"{len(frame)} trades · net {_money(frame['net'].sum())} · max drawdown {_money(max_drawdown(frame['net']))} · "
+                f"profit factor {pf} · avg win {_money(wins['net'].mean() if len(wins) else 0)} · "
+                f"avg loss {_money(losses['net'].mean() if len(losses) else 0)}")
+        _term_html(term_panel("Cumulative net P&L", f"<div class='t-empty'>{_esc(note)}</div>"))
+        labels = ["start"] + [f"{r.symbol} {r.exit_time:%d %b %H:%M}" if not pd.isna(r.exit_time) else r.symbol
+                              for r in frame.itertuples()]
+        values = [0.0] + list(frame["net"].cumsum())
+        steps = [0.0] + list(frame["net"])
+        fig = go.Figure(go.Scatter(
+            x=list(range(len(values))), y=values, mode="lines+markers", line=dict(color="#338ced", width=2),
+            marker=dict(size=8), customdata=list(zip(labels, steps)),
+            hovertemplate="%{customdata[0]}<br>trade ₹%{customdata[1]:+,.0f}<br>total ₹%{y:+,.0f}<extra></extra>"))
+        fig.add_hline(y=0, line_color="#556070", line_width=1)
+        fig.update_layout(height=280, margin=dict(l=70, r=20, t=10, b=50), paper_bgcolor="#10141b", plot_bgcolor="#10141b",
+                          font=dict(color="#93a0b4", family="ui-monospace, Menlo, Consolas, monospace", size=11),
+                          showlegend=False,
+                          xaxis=dict(title="closed trades, in order", showgrid=False, zeroline=False, automargin=True),
+                          yaxis=dict(title="₹ net", gridcolor="#222a36", zeroline=False, tickformat=",.0f", automargin=True))
+        st.plotly_chart(fig, theme=None, config={"displayModeBar": False}, key="term_equity")
+    views = [("By exit reason", "exit_reason", "Exit"), ("By strategy", "strategy", "Strategy"),
+             ("By entry hour (IST)", "hour", "Hour"), ("By side", "action", "Side")]
+    for tab, (title, key, label) in zip(st.tabs([v[0] for v in views]), views):
+        with tab:
+            _breakdown_panel(title, frame, key, label)
+
+    # ---------------- filter lab (record only)
+    lab = filter_lab_rows(all_closed)
+    measured = int(all_closed["cost_risk_pct"].notna().sum()) if len(all_closed) else 0
+    rows = [[x["measure"], str(x["bucket"]), str(x["trades"]), f"{x['win']:.0%}", (_money(x["net"]), _tone(x["net"])),
+             (_val(x["avg_r"], "{:+.2f}"), _tone(x["avg_r"]))] for x in lab]
+    _term_html(term_panel("Filter lab (recorded only, blocks nothing)", term_table(
+        ["Measurement", "Bucket", ">Trades", ">Net wins", ">Net", ">Avg R"], rows,
+        "Values are recorded on new trades from now on."),
+        f"{measured} measured trades · wait for about 100 before changing rules"))
+
+
+def render_manual_execution(trader, signals):
+    if not signals:
+        return
+    st.subheader("Manual Execution")
+    st.caption("The price is checked again when you click. Quantity follows your risk per trade and position limits.")
+    for idx, s in enumerate(signals):
+        quality = s.get("quality_score", 0)
+        css = "high-quality-signal" if quality >= 80 else "medium-quality-signal" if quality >= 60 else "low-quality-signal"
+        col_a, col_b, col_c = st.columns([3, 1, 1])
+        with col_a:
+            name = s.get("strategy_name", s.get("strategy"))
+            st.markdown(f"<div class='{css}'><strong>{_esc(s['symbol'].replace('.NS', ''))}</strong> - {s['action']} @ "
+                        f"₹{s['entry']:.2f}<br>Strategy: {_esc(name)} | Quality: {quality}/100<br>"
+                        f"SL ₹{s['stop_loss']:.2f} | Target ₹{s['target']:.2f} | R:R {s.get('risk_reward', 0):.2f}</div>",
+                        unsafe_allow_html=True)
+        with col_b:
+            st.write(f"Qty: {trader.max_quantity(s['action'], s['entry'], s['stop_loss'])[0]}")
+            if s.get("is_demo"):
+                st.caption("⛔ Synthetic/demo data: execution blocked")
+        with col_c:
+            if st.button("Execute", key=f"exec_{s['symbol']}_{s.get('strategy')}_{idx}"):
+                success, msg = trader.execute_signal(s)
+                (st.success if success else st.error)(msg)
+
+
 def initialize_application():
     """Initialize the application with comprehensive error handling"""
     
@@ -4595,277 +5039,11 @@ if __name__ == "__main__":
         # (see generate_quality_signals) so a run always finishes before the next refresh.
         st_autorefresh(interval=PRICE_REFRESH_MS, key="price_refresh_improved")
 
-        # Enhanced UI with Circular Market Mood Gauges
-        st.markdown("<h1 style='text-align:center; color: #1e3a8a;'>Rantv Intraday Terminal Pro - ENHANCED</h1>", unsafe_allow_html=True)
-        st.markdown("<h4 style='text-align:center; color: #6b7280;'>Full Stock Scanning & High-Quality Signal Generation Enabled</h4>", unsafe_allow_html=True)
+        st.markdown(TERMINAL_CSS, unsafe_allow_html=True)
+        strip_slot = st.container()      # filled after the sidebar, once settings and positions are up to date
+        if st.sidebar.button("🔄 Refresh now", key="manual_refresh_btn", width='stretch'):
+            st.rerun()
 
-        # Market overview with enhanced metrics
-        cols = st.columns(7)
-        try:
-            nift = data_manager._validate_live_price("^NSEI")
-            cols[0].metric("NIFTY 50", f"₹{nift:,.2f}")
-        except Exception:
-            cols[0].metric("NIFTY 50", "N/A")
-        try:
-            bn = data_manager._validate_live_price("^NSEBANK")
-            cols[1].metric("BANK NIFTY", f"₹{bn:,.2f}")
-        except Exception:
-            cols[1].metric("BANK NIFTY", "N/A")
-        cols[2].metric("Market Status", "LIVE" if market_open() else "CLOSED")
-        
-        # NEW: Market Regime Display
-        market_regime = data_manager.get_market_regime()
-        regime_color = {
-            "TRENDING": "🟢",
-            "VOLATILE": "🟡", 
-            "MEAN_REVERTING": "🔵",
-            "NEUTRAL": "⚪"
-        }.get(market_regime, "⚪")
-        cols[3].metric("Market Regime", f"{regime_color} {market_regime}")
-        
-        # NEW: Peak Hours Indicator
-        peak_hours = is_peak_market_hours()
-        peak_color = "🟢" if peak_hours else "🔴"
-        cols[4].metric("Trading Window (9:30-15:00)", f"{peak_color} {'YES' if peak_hours else 'NO'}")
-        
-        cols[5].metric("Auto Trades", f"{trader.auto_trades_count}/{MAX_AUTO_TRADES}")
-        cols[6].metric("Available Cash", f"₹{trader.cash:,.0f}")
-    
-        # Manual refresh button
-        col1, col2, col3 = st.columns([2, 1, 1])
-        with col1:
-            st.markdown(f"<div style='text-align: left; color: #6b7280; font-size: 14px;'>Refresh Count: <span class='refresh-counter'>{st.session_state.refresh_count}</span></div>", unsafe_allow_html=True)
-        with col2:
-            if st.button("🔄 Manual Refresh", key="manual_refresh_btn", width='stretch'):
-                st.rerun()
-        with col3:
-            if st.button("📊 Update Prices", key="update_prices_btn", width='stretch'):
-                st.rerun()
-    
-        # Market Mood Gauges for Nifty50 & BankNifty
-        st.subheader("📊 Market Mood Gauges")
-
-        @st.cache_data(ttl=30, show_spinner=False)
-        def _fetch_index_snapshot(index_symbol):
-            kdf = data_manager._kite_candles(index_symbol, "5m", 3)
-            if kdf is not None and len(kdf) >= 2:
-                return {"current": float(kdf["Close"].iloc[-1]), "prev": float(kdf["Close"].iloc[-2])}
-            if data_manager._data_mode() == "kite":
-                return None
-            data = yf_download_robust(index_symbol, period="1d", interval="5m", auto_adjust=False)
-            if data is None or data.empty or len(data) < 2:
-                return None
-            if isinstance(data.columns, pd.MultiIndex):
-                if index_symbol in data.columns.get_level_values(-1):
-                    close = data.xs(index_symbol, axis=1, level=-1)["Close"]
-                else:
-                    data.columns = ["_".join(map(str, col)).strip() for col in data.columns.values]
-                    close_col = next((c for c in data.columns if c.startswith("Close")), None)
-                    close = data[close_col] if close_col else None
-            else:
-                close = data["Close"]
-            if close is None or len(close) < 2:
-                return None
-            return {
-                "current": float(close.iloc[-1]),
-                "prev": float(close.iloc[-2]),
-            }
-
-        mood_data_is_live = True
-
-        snap = _fetch_index_snapshot("^NSEI")
-        if snap:
-            nifty_current = snap["current"]
-            nifty_change = ((snap["current"] - snap["prev"]) / snap["prev"]) * 100
-            nifty_sentiment = max(0, min(100, round(50 + (nifty_change * 8))))
-        else:
-            mood_data_is_live = False
-            nifty_current, nifty_change, nifty_sentiment = 22000, 0.15, 65
-
-        snap = _fetch_index_snapshot("^NSEBANK")
-        if snap:
-            banknifty_current = snap["current"]
-            banknifty_change = ((snap["current"] - snap["prev"]) / snap["prev"]) * 100
-            banknifty_sentiment = max(0, min(100, round(50 + (banknifty_change * 8))))
-        else:
-            mood_data_is_live = False
-            banknifty_current, banknifty_change, banknifty_sentiment = 48000, 0.25, 70
-
-        if not mood_data_is_live:
-            st.warning("⚠️ Live index data unavailable right now (Yahoo Finance may be rate-limiting this server) — "
-                       "showing placeholder values below, not real prices. This usually resolves on its own after a "
-                       "few minutes; if it persists, it's a data-source issue, not an app bug.")
-
-        # Display Circular Market Mood Gauges with Rounded Percentages
-        col1, col2, col3, col4 = st.columns(4)
-        with col1:
-            st.markdown(create_circular_market_mood_gauge("NIFTY 50", nifty_current, nifty_change, nifty_sentiment), unsafe_allow_html=True)
-        with col2:
-            st.markdown(create_circular_market_mood_gauge("BANK NIFTY", banknifty_current, banknifty_change, banknifty_sentiment), unsafe_allow_html=True)
-        with col3:
-            market_status = "LIVE" if market_open() else "CLOSED"
-            status_sentiment = 80 if market_open() else 20
-            st.markdown(create_circular_market_mood_gauge("MARKET", 0, 0, status_sentiment).replace("₹0", market_status).replace("0.00%", ""), unsafe_allow_html=True)
-        with col4:
-            peak_hours_status = "PEAK" if is_peak_market_hours() else "OFF-PEAK"
-            peak_sentiment = 80 if is_peak_market_hours() else 30
-            st.markdown(create_circular_market_mood_gauge("PEAK HOURS", 0, 0, peak_sentiment).replace("₹0", "9:30AM-3PM").replace("0.00%", peak_hours_status), unsafe_allow_html=True)
-    
-        # Main metrics with card styling
-        st.subheader("📈 Live Metrics")
-        cols = st.columns(4)
-        with cols[0]:
-            st.markdown(f"""
-            <div class="metric-card">
-                <div style="font-size: 12px; color: #6b7280;">Available Cash</div>
-                <div style="font-size: 20px; font-weight: bold; color: #1e3a8a;">₹{trader.cash:,.0f}</div>
-            </div>
-            """, unsafe_allow_html=True)
-        with cols[1]:
-            st.markdown(f"""
-            <div class="metric-card">
-                <div style="font-size: 12px; color: #6b7280;">Account Value</div>
-                <div style="font-size: 20px; font-weight: bold; color: #1e3a8a;">₹{trader.equity():,.0f}</div>
-            </div>
-            """, unsafe_allow_html=True)
-        with cols[2]:
-            st.markdown(f"""
-            <div class="metric-card">
-                <div style="font-size: 12px; color: #6b7280;">Open Positions</div>
-                <div style="font-size: 20px; font-weight: bold; color: #1e3a8a;">{len(trader.positions)}</div>
-            </div>
-            """, unsafe_allow_html=True)
-        with cols[3]:
-            open_pnl = sum([p.get('current_pnl', 0) for p in trader.positions.values()])
-            pnl_color = "#059669" if open_pnl >= 0 else "#dc2626"
-            st.markdown(f"""
-            <div class="metric-card">
-                <div style="font-size: 12px; color: #6b7280;">Open P&L</div>
-                <div style="font-size: 20px; font-weight: bold; color: {pnl_color};">₹{open_pnl:+.2f}</div>
-            </div>
-            """, unsafe_allow_html=True)
-    
-        # NEW: Signal Quality Overview with updated thresholds
-        st.subheader("🎯 Signal Quality Overview")
-        quality_cols = st.columns(4)
-        
-        with quality_cols[0]:
-            st.markdown("""
-            <div class="high-quality-signal">
-                <div style="font-size: 14px; font-weight: bold;">High Quality</div>
-                <div style="font-size: 12px; margin-top: 5px;">• RR ≥ 2.5:1</div>
-                <div style="font-size: 12px;">• Volume ≥ 1.3x</div>
-                <div style="font-size: 12px;">• Confidence ≥ 70%</div>
-                <div style="font-size: 12px;">• ADX ≥ 25</div>
-            </div>
-            """, unsafe_allow_html=True)
-        
-        with quality_cols[1]:
-            st.markdown("""
-            <div class="medium-quality-signal">
-                <div style="font-size: 14px; font-weight: bold;">Medium Quality</div>
-                <div style="font-size: 12px; margin-top: 5px;">• RR ≥ 2.0:1</div>
-                <div style="font-size: 12px;">• Volume ≥ 1.2x</div>
-                <div style="font-size: 12px;">• Confidence ≥ 65%</div>
-                <div style="font-size: 12px;">• ADX ≥ 20</div>
-            </div>
-            """, unsafe_allow_html=True)
-        
-        with quality_cols[2]:
-            st.markdown("""
-            <div class="metric-card">
-                <div style="font-size: 12px; color: #6b7280;">Min Confidence</div>
-                <div style="font-size: 20px; font-weight: bold; color: #1e3a8a;">70%</div>
-                <div style="font-size: 11px; margin-top: 3px;">Reduced from 75%</div>
-            </div>
-            """, unsafe_allow_html=True)
-        
-        with quality_cols[3]:
-            st.markdown("""
-            <div class="metric-card">
-                <div style="font-size: 12px; color: #6b7280;">Min Score</div>
-                <div style="font-size: 20px; font-weight: bold; color: #1e3a8a;">6</div>
-                <div style="font-size: 11px; margin-top: 3px;">Reduced from 7</div>
-            </div>
-            """, unsafe_allow_html=True)
-    
-        # NEW: Peak Hours Optimization Notice
-        if is_peak_market_hours():
-            st.markdown("""
-            <div class="alert-success">
-                <strong>🎯 Peak Market Hours Active (9:30 AM - 3:00 PM)</strong>
-                <div style="margin-top: 5px;">
-                    • Increased signal frequency during peak hours<br>
-                    • More aggressive scanning for opportunities<br>
-                    • Higher probability setups prioritized
-                </div>
-            </div>
-            """, unsafe_allow_html=True)
-    
-        # NEW: Auto-Execution Status Panel
-        st.subheader("🚀 Auto-Execution Status")
-        
-        auto_status_cols = st.columns(4)
-        with auto_status_cols[0]:
-            status_class = "auto-exec-active" if trader.auto_execution else "auto-exec-inactive"
-            status_text = "🟢 ACTIVE" if trader.auto_execution else "⚪ INACTIVE"
-            st.markdown(f"""
-            <div class="{status_class}">
-                <div style="font-size: 14px; font-weight: bold;">Auto Execution</div>
-                <div style="font-size: 16px; margin-top: 5px;">{status_text}</div>
-            </div>
-            """, unsafe_allow_html=True)
-        
-        with auto_status_cols[1]:
-            can_trade = trader.can_auto_trade()
-            trade_status = "✅ READY" if can_trade else "⏸️ PAUSED"
-            trade_class = "auto-exec-active" if can_trade else "auto-exec-inactive"
-            st.markdown(f"""
-            <div class="{trade_class}">
-                <div style="font-size: 14px; font-weight: bold;">Trade Status</div>
-                <div style="font-size: 16px; margin-top: 5px;">{trade_status}</div>
-            </div>
-            """, unsafe_allow_html=True)
-        
-        with auto_status_cols[2]:
-            market_status = "🟢 OPEN" if market_open() else "🔴 CLOSED"
-            market_class = "auto-exec-active" if market_open() else "auto-exec-inactive"
-            st.markdown(f"""
-            <div class="{market_class}">
-                <div style="font-size: 14px; font-weight: bold;">Market</div>
-                <div style="font-size: 16px; margin-top: 5px;">{market_status}</div>
-            </div>
-            """, unsafe_allow_html=True)
-        
-        with auto_status_cols[3]:
-            auto_trades_left = MAX_AUTO_TRADES - trader.auto_trades_count
-            daily_trades_left = MAX_DAILY_TRADES - trader.daily_trades
-            st.markdown(f"""
-            <div class="metric-card">
-                <div style="font-size: 12px; color: #6b7280;">Auto Trades Left</div>
-                <div style="font-size: 20px; font-weight: bold; color: #1e3a8a;">{auto_trades_left}/{MAX_AUTO_TRADES}</div>
-                <div style="font-size: 11px; margin-top: 3px;">Daily Trades: {daily_trades_left}/{MAX_DAILY_TRADES}</div>
-            </div>
-            """, unsafe_allow_html=True)
-    
-        # NEW: High Accuracy Strategies Overview
-        st.subheader("🎯 High Accuracy Strategies")
-        high_acc_cols = st.columns(len(HIGH_ACCURACY_STRATEGIES))
-        
-        for idx, (strategy_key, config) in enumerate(HIGH_ACCURACY_STRATEGIES.items()):
-            with high_acc_cols[idx]:
-                perf = trader.strategy_performance.get(strategy_key, {"signals": 0, "trades": 0, "wins": 0, "pnl": 0})
-                win_rate = perf["wins"] / perf["trades"] if perf["trades"] > 0 else 0
-                
-                st.markdown(f"""
-                <div class="high-accuracy-card">
-                    <div style="font-size: 12px; color: #fef3c7;">{config['name']}</div>
-                    <div style="font-size: 16px; font-weight: bold; margin: 5px 0;">{win_rate:.1%} Win Rate</div>
-                    <div style="font-size: 11px;">Signals: {perf['signals']} | Trades: {perf['trades']}</div>
-                    <div style="font-size: 11px; color: {'#86efac' if perf['pnl'] >= 0 else '#fca5a5'}">P&L: ₹{perf['pnl']:+.2f}</div>
-                </div>
-                """, unsafe_allow_html=True)
-    
         # ---------------- Kite Connect login (sidebar) ----------------
         kite_mgr = data_manager.kite_manager
         st.sidebar.header("🔐 Kite Connect")
@@ -4936,7 +5114,7 @@ if __name__ == "__main__":
                     st.sidebar.write(f"**{config['name']}**")
                     st.sidebar.write(f"📊 Signals: {perf['signals']} | Trades: {perf['trades']}")
                     st.sidebar.write(f"🎯 Win Rate: <span style='color: {color};'>{win_rate:.1%}</span>", unsafe_allow_html=True)
-                    st.sidebar.write(f"💰 P&L: ₹{perf['pnl']:+.2f}")
+                    st.sidebar.write(f"💰 Net P&L: ₹{perf['pnl']:+.2f}")
                     st.sidebar.markdown("---")
         
         # Standard Strategies
@@ -4950,7 +5128,7 @@ if __name__ == "__main__":
                     st.sidebar.write(f"**{config['name']}**")
                     st.sidebar.write(f"📊 Signals: {perf['signals']} | Trades: {perf['trades']}")
                     st.sidebar.write(f"🎯 Win Rate: <span style='color: {color};'>{win_rate:.1%}</span>", unsafe_allow_html=True)
-                    st.sidebar.write(f"💰 P&L: ₹{perf['pnl']:+.2f}")
+                    st.sidebar.write(f"💰 Net P&L: ₹{perf['pnl']:+.2f}")
                     st.sidebar.markdown("---")
     
         st.sidebar.header("⚙️ Trading Configuration")
@@ -4969,7 +5147,14 @@ if __name__ == "__main__":
         # NEW: Enhanced Risk Management Settings
         st.sidebar.subheader("🎯 Enhanced Risk Management")
         enable_ml = st.sidebar.checkbox("Enable ML Enhancement", value=JOBLIB_AVAILABLE, disabled=not JOBLIB_AVAILABLE, key="ml_toggle")
-        kelly_sizing = st.sidebar.checkbox("Kelly Position Sizing", value=True, key="kelly_toggle")
+        trader.risk_per_trade = float(st.sidebar.number_input(
+            "Risk per trade (₹)", min_value=100.0, max_value=50000.0, step=100.0,
+            value=min(max(float(RISK_PER_TRADE), 100.0), 50000.0), key="risk_per_trade_input",
+            help="Rupees lost if the original stop is hit, before charges (1R). Quantity is sized from this."))
+        trader.daily_loss_limit = float(st.sidebar.number_input(
+            "Daily loss limit (₹)", min_value=500.0, max_value=500000.0, step=500.0,
+            value=min(max(float(DAILY_LOSS_LIMIT), 500.0), 500000.0), key="daily_loss_input",
+            help="Once today's net result (closed + open, after charges) reaches this loss, no new trades today."))
         enable_signal_filtering = st.sidebar.checkbox("Enable Signal Filtering", value=True, 
                                                      help="Filter only high-quality signals with volume confirmation", key="signal_filter_toggle")
         
@@ -5032,6 +5217,10 @@ if __name__ == "__main__":
             st.sidebar.write(f"- Market open: {market_open()}")
             st.sidebar.write(f"- ALL CHECKS PASS: {trader.can_auto_trade()}")
     
+        trader.update_positions_pnl()     # exits first, so every panel shows the current state
+        with strip_slot:
+            render_status_strip(trader)
+
         # Enhanced Tabs with Kite Connect Live Charts
         tabs = st.tabs([
             "📈 Dashboard", 
@@ -5050,61 +5239,8 @@ if __name__ == "__main__":
         # Tab 1: Dashboard
         try:
             with tabs[0]:
-                st.subheader("Account Summary")
-                trader.update_positions_pnl()
-                perf = trader.get_performance_stats()
-            
-                c1, c2, c3, c4 = st.columns(4)
-                c1.metric("Total Value", f"₹{trader.equity():,.0f}", delta=f"₹{trader.equity() - trader.initial_capital:+,.0f}")
-                c2.metric("Available Cash", f"₹{trader.cash:,.0f}")
-                c3.metric("Open Positions", len(trader.positions))
-                c4.metric("Total P&L", f"₹{perf['total_pnl'] + perf['open_pnl']:+.2f}")
-            
-                # Strategy Performance Overview
-                st.subheader("Strategy Performance Overview")
-                strategy_data = []
-                for strategy, config in TRADING_STRATEGIES.items():
-                    if strategy in trader.strategy_performance:
-                        perf_data = trader.strategy_performance[strategy]
-                        if perf_data["trades"] > 0:
-                            win_rate = perf_data["wins"] / perf_data["trades"]
-                            strategy_data.append({
-                                "Strategy": config["name"],
-                                "Type": config["type"],
-                                "Signals": perf_data["signals"],
-                                "Trades": perf_data["trades"],
-                                "Win Rate": f"{win_rate:.1%}",
-                                "P&L": f"₹{perf_data['pnl']:+.2f}"
-                            })
-            
-                # Add high accuracy strategies
-                for strategy, config in HIGH_ACCURACY_STRATEGIES.items():
-                    if strategy in trader.strategy_performance:
-                        perf_data = trader.strategy_performance[strategy]
-                        if perf_data["trades"] > 0:
-                            win_rate = perf_data["wins"] / perf_data["trades"]
-                            strategy_data.append({
-                                "Strategy": f"🔥 {config['name']}",
-                                "Type": config["type"],
-                                "Signals": perf_data["signals"],
-                                "Trades": perf_data["trades"],
-                                "Win Rate": f"{win_rate:.1%}",
-                                "P&L": f"₹{perf_data['pnl']:+.2f}"
-                            })
-            
-                if strategy_data:
-                    st.dataframe(pd.DataFrame(strategy_data), width='stretch')
-                else:
-                    st.info("No strategy performance data available yet.")
-            
-                # Open Positions
-                st.subheader("📊 Open Positions")
-                open_positions = trader.get_open_positions_data()
-                if open_positions:
-                    st.dataframe(pd.DataFrame(open_positions), width='stretch')
-                else:
-                    st.info("No open positions")
-    
+                render_terminal_dashboard(trader)
+
             # Tab 2: Signals
         except Exception as _tab_e:
             with tabs[0]:
@@ -5113,17 +5249,9 @@ if __name__ == "__main__":
         try:
             with tabs[1]:
                 st.subheader("Multi-Strategy BUY/SELL Signals")
-                st.markdown("""
-                <div class="alert-success">
-                    <strong>🎯 UPDATED Signal Parameters:</strong> 
-                    • Confidence threshold reduced from 75% to <strong>70%</strong><br>
-                    • Minimum score reduced from 7 to <strong>6</strong><br>
-                    • Added ADX trend filter: <strong>ADX > 25</strong><br>
-                    • Optimized for peak market hours (9:30 AM - 3:00 PM)<br>
-                    • These changes should generate more trading opportunities
-                </div>
-                """, unsafe_allow_html=True)
-            
+                st.caption("Signals are decided on closed 15-minute candles and priced at the latest price. "
+                           "A signal is dropped if price has already moved too far from the candle that produced it.")
+
                 col1, col2, col3 = st.columns([1, 2, 1])
                 with col1:
                     generate_btn = st.button("Generate Signals", type="primary", width='stretch', key="generate_signals_btn")
@@ -5282,89 +5410,22 @@ if __name__ == "__main__":
                     
                         st.dataframe(pd.DataFrame(data_rows), width='stretch')
                     
-                        # AUTO-EXECUTION LOGIC
-                        if trader.auto_execution and trader.can_auto_trade():
-                            # Check if we should auto-execute
-                            auto_execute_now = False
-                        
-                            # Auto-execute if:
-                            # 1. Auto-execution button was clicked
-                            # 2. OR if we have signals and auto-execution is enabled (auto-generate mode)
-                            if auto_exec_btn:
-                                auto_execute_now = True
-                                st.info("🚀 Manual auto-execution triggered")
-                            elif auto_generate:
-                                # Auto-execution only runs after the full scan, and only for quality >= AUTO_EXEC_MIN_QUALITY
-                                high_quality_signals = [s for s in exec_signals if s.get('quality_score', 0) >= AUTO_EXEC_MIN_QUALITY]
-                                if high_quality_signals:
-                                    auto_execute_now = True
-                                    st.info(f"🚀 Found {len(high_quality_signals)} high-quality signals for auto-execution")
-                        
-                            if auto_execute_now:
-                                executed = trader.auto_execute_signals(exec_signals if not auto_exec_btn else signals)
-                                if executed:
-                                    st.success(f"✅ Auto-execution completed: {len(executed)} trades executed")
-                                    for msg in executed:
-                                        st.write(f"✓ {msg}")
-                                    # Refresh to show new positions
-                                    st.rerun()
-                                else:
-                                    st.warning("No trades were auto-executed. Check trade limits or existing positions.")
-                            elif trader.auto_execution and not auto_execute_now:
-                                st.info(f"Auto-execution is active. When a full scan completes, the best signals with quality score ≥ {AUTO_EXEC_MIN_QUALITY} are executed (ranked best-first across all stocks).")
-                    
-                        st.subheader("Manual Execution")
-                        for idx, s in enumerate(signals[:5]):  # Show only first 5 for better UI
-                            quality_score = s.get('quality_score', 0)
-                            if quality_score >= 80:
-                                quality_class = "high-quality-signal"
-                            elif quality_score >= 60:
-                                quality_class = "medium-quality-signal"
+                        # AUTO-EXECUTION: after a full scan, or on request. Blocked entries are logged with the reason.
+                        if trader.auto_execution and (auto_exec_btn or (auto_generate and exec_signals)):
+                            executed = trader.auto_execute_signals(signals if auto_exec_btn else exec_signals)
+                            if executed:
+                                st.success(f"✅ Auto-execution completed: {len(executed)} trades executed")
+                                for msg in executed:
+                                    st.write(f"✓ {msg}")
+                                st.rerun()      # refresh to show new positions
                             else:
-                                quality_class = "low-quality-signal"
-                        
-                            col_a, col_b, col_c = st.columns([3,1,1])
-                            with col_a:
-                                action_color = "🟢" if s["action"] == "BUY" else "🔴"
-                                is_high_acc = s["strategy"] in HIGH_ACCURACY_STRATEGIES
-                                strategy_display = f"🔥 {s['strategy_name']}" if is_high_acc else s['strategy_name']
-                                volume_ratio = s.get('volume_ratio', 1)
-                            
-                                st.markdown(f"""
-                                <div class="{quality_class}">
-                                    <strong>{action_color} {s['symbol'].replace('.NS','')}</strong> - {s['action']} @ ₹{s['entry']:.2f}<br>
-                                    Strategy: {strategy_display} | Quality: {quality_score}/100<br>
-                                    R:R: {s['risk_reward']:.2f} | Volume: {volume_ratio:.1f}x
-                                </div>
-                                """, unsafe_allow_html=True)
-                            with col_b:
-                                if kelly_sizing:
-                                    try:
-                                        data = trader.data_manager.get_stock_data(s["symbol"], "15m")
-                                        atr = data["ATR"].iloc[-1] if "ATR" in data.columns else s["entry"] * 0.01
-                                        qty = trader.data_manager.calculate_optimal_position_size(
-                                            s["symbol"], s["win_probability"], s["risk_reward"], 
-                                            trader.cash, s["entry"], atr, stop_loss=s.get("stop_loss")
-                                        )
-                                    except:
-                                        qty = int((trader.cash * TRADE_ALLOC) / s["entry"])
-                                else:
-                                    qty = int((trader.cash * TRADE_ALLOC) / s["entry"])
-                                st.write(f"Qty: {qty}")
-                                if s.get("is_demo"):
-                                    st.caption("⛔ Synthetic/demo data — execution blocked")
-                            with col_c:
-                                if st.button(f"Execute", key=f"exec_{s['symbol']}_{s['strategy']}_{idx}_{int(time.time())}"):
-                                    success, msg = trader.execute_trade(
-                                        symbol=s["symbol"], action=s["action"], quantity=qty, price=s["entry"],
-                                        stop_loss=s["stop_loss"], target=s["target"], win_probability=s.get("win_probability",0.75),
-                                        strategy=s.get("strategy"), is_demo_data=s.get("is_demo", False)
-                                    )
-                                    if success:
-                                        st.success(msg)
-                                        st.rerun()
-                                    else:
-                                        st.error(msg)
+                                st.warning("No trades were auto-executed. See the Dashboard's signal panel for the reasons.")
+                        elif trader.auto_execution:
+                            st.info(f"Auto-execution is active. When a full scan completes, the best signals with quality score "
+                                    f"≥ {AUTO_EXEC_MIN_QUALITY} are executed (ranked best-first across all stocks).")
+
+                        if scan_done:
+                            render_manual_execution(trader, signals[:5])
                     else:
                         # Provide helpful feedback when no signals are found
                         if market_open():
@@ -5379,7 +5440,7 @@ if __name__ == "__main__":
                             - Try lowering confidence threshold below 70%
                             - Try lowering minimum score below 6
                             - Scan during peak market hours (9:30 AM - 3:00 PM)
-                            """.format(market_regime))
+                            """.format(trader.data_manager.get_market_regime()))
                         else:
                             st.info("Market is closed. Signals are only generated during market hours (9:15 AM - 3:30 PM).")
                 else:
@@ -5394,13 +5455,14 @@ if __name__ == "__main__":
                                 "Confidence": f"{x.get('confidence', 0):.0%}", "Quality": x.get("quality_score", 0),
                                 "R:R": f"{x.get('risk_reward', 0):.2f}", "Vol ratio": f"{x.get('volume_ratio', 1):.1f}x",
                             } for x in _ls["signals"]]), width='stretch', hide_index=True)
-                            if auto_exec_btn and trader.can_auto_trade():
+                            if auto_exec_btn:
                                 _ex = trader.auto_execute_signals(_ls["signals"])
                                 if _ex:
                                     st.success(f"✅ Executed {len(_ex)} trades from the last scan")
                                     st.rerun()
                                 else:
-                                    st.warning("No trades executed from the last scan (limits, cash, or positions already open).")
+                                    st.warning("No trades executed from the last scan. See the Dashboard's signal panel for the reasons.")
+                            render_manual_execution(trader, _ls["signals"][:5])
                         _ld = _ls.get("diag") or {}
                         with st.expander("🔎 Diagnostics of the last completed scan"):
                             st.write("**Funnel**", _ld.get("funnel", {}))
@@ -5449,13 +5511,15 @@ if __name__ == "__main__":
             
                 if st.button("Execute Paper Trade", type="primary", key="paper_execute_btn"):
                     try:
-                        data = data_manager.get_stock_data(symbol, "15m")
-                        price = float(data["Close"].iloc[-1])
-                    
+                        data = trader.data_manager.get_signal_data(symbol)
+                        price = trader._live_close(symbol)
+                        if price is None or data is None or bool(data.attrs.get("is_demo", False)):
+                            raise ValueError("no real price for this stock right now")
+
                         # Calculate support/resistance, ATR for stop loss/target
                         atr = float(data["ATR"].iloc[-1]) if 'ATR' in data.columns else price * 0.01
                         support, resistance = trader.calculate_support_resistance(symbol, price)
-                    
+
                         # Calculate stop loss and target using IMPROVED method
                         target, stop_loss = trader.calculate_improved_stop_target(
                             price, action, atr, price, support, resistance
@@ -5505,15 +5569,13 @@ if __name__ == "__main__":
                             pnl_color = "green" if pnl_value >= 0 else "red"
                         
                             st.markdown(f"""
-                            <div style="padding: 10px; border-left: 4px solid {'#059669' if pos['Action'] == 'BUY' else '#dc2626'}; 
-                                     background: linear-gradient(135deg, {'#d1fae5' if pos['Action'] == 'BUY' else '#fee2e2'} 0%, 
-                                     {'#a7f3d0' if pos['Action'] == 'BUY' else '#fecaca'} 100%); border-radius: 8px;">
+                            <div class="{'trade-buy' if pos['Action'] == 'BUY' else 'trade-sell'}">
                                 <strong>{action_color} {pos['Symbol']}</strong> | {pos['Action']} | Qty: {pos['Quantity']}<br>
                                 Entry: {pos['Entry Price']} | Current: {pos['Current Price']}<br>
                                 <span style="color: {pnl_color}">{pnl_text}</span> | {pos['Variance %']}
                             </div>
                             """, unsafe_allow_html=True)
-                    
+
                         with col2:
                             st.write(f"SL: {pos['Stop Loss']}")
                             st.write(f"TG: {pos['Target']}")
@@ -5541,7 +5603,7 @@ if __name__ == "__main__":
                 with col2:
                     st.metric("Win Rate", f"{perf['win_rate']:.1%}")
                 with col3:
-                    st.metric("Total P&L", f"₹{perf['total_pnl']:+.2f}")
+                    st.metric("Net P&L (after est. charges)", f"₹{sum(trade_economics(t)['net'] for t in trader.trade_log if t.get('status') == 'CLOSED'):+,.2f}")
                 with col4:
                     st.metric("Open P&L", f"₹{perf['open_pnl']:+.2f}")
     
@@ -5577,10 +5639,15 @@ if __name__ == "__main__":
                     _h["date"] = _h["entry_dt"].dt.date
                     _h["strategy"] = _h["strategy"].fillna("Manual")
                     _h["symbol_short"] = _h["symbol"].str.replace(".NS", "", regex=False)
+                    _econ = pd.DataFrame([trade_economics(r) for r in _h.to_dict("records")], index=_h.index)
+                    _is_closed = _h["status"] == "CLOSED"
+                    for _c, _k in (("charges_est", "charges"), ("net_pnl", "net"), ("r_multiple", "r")):
+                        _h[_c] = pd.to_numeric(_econ[_k], errors="coerce").where(_is_closed)
 
                     # ---- download full backup / restore
                     _bc1, _bc2 = st.columns([1, 2])
-                    _bc1.download_button("⬇️ Download full history (CSV)", _db.load_trades().to_csv(index=False).encode("utf-8"),
+                    _export = _db.load_trades().merge(_h[["trade_id", "charges_est", "net_pnl", "r_multiple"]], on="trade_id", how="left")
+                    _bc1.download_button("⬇️ Download full history (CSV)", _export.to_csv(index=False).encode("utf-8"),
                                          file_name=f"trade_history_{now_indian().strftime('%Y%m%d')}.csv", mime="text/csv", key="hist_dl")
                     with _bc2.expander("Restore from a CSV backup"):
                         _up = st.file_uploader("Upload a CSV previously downloaded here", type="csv", key="hist_upload")
@@ -5607,30 +5674,31 @@ if __name__ == "__main__":
                         _v = _v[_v["auto_trade"].astype(bool)]
 
                     _closed = _v[_v["status"] == "CLOSED"]
-                    _wins = _closed[_closed["pnl"] > 0]
-                    _loss = _closed[_closed["pnl"] <= 0]
+                    _wins = _closed[_closed["net_pnl"] > 0]
+                    _loss = _closed[_closed["net_pnl"] <= 0]
                     _n = len(_closed)
                     _wr = (len(_wins) / _n) if _n else 0.0
-                    _gp, _gl = _wins["pnl"].sum(), -_loss["pnl"].sum()
+                    _gp, _gl = _wins["net_pnl"].sum(), -_loss["net_pnl"].sum()
                     _pf = (_gp / _gl) if _gl > 0 else (float("inf") if _gp > 0 else 0.0)
                     k1, k2, k3, k4, k5 = st.columns(5)
                     k1.metric("Closed trades", _n)
                     k2.metric("Win rate", f"{_wr:.1%}")
-                    k3.metric("Net P&L", f"₹{_closed['pnl'].sum():+,.0f}")
+                    k3.metric("Net P&L (after charges)", f"₹{_closed['net_pnl'].sum():+,.0f}",
+                              help=f"Gross ₹{_closed['pnl'].sum():+,.0f}, estimated charges ₹{_closed['charges_est'].sum():,.0f}")
                     k4.metric("Profit factor", "∞" if _pf == float("inf") else f"{_pf:.2f}")
-                    k5.metric("Expectancy / trade", f"₹{(_closed['pnl'].mean() if _n else 0):+,.0f}")
+                    k5.metric("Expectancy / trade", f"₹{(_closed['net_pnl'].mean() if _n else 0):+,.0f}")
                     k6, k7, k8, k9, k10 = st.columns(5)
-                    k6.metric("Avg win", f"₹{(_wins['pnl'].mean() if len(_wins) else 0):+,.0f}")
-                    k7.metric("Avg loss", f"₹{(_loss['pnl'].mean() if len(_loss) else 0):+,.0f}")
-                    k8.metric("Best trade", f"₹{(_closed['pnl'].max() if _n else 0):+,.0f}")
-                    k9.metric("Worst trade", f"₹{(_closed['pnl'].min() if _n else 0):+,.0f}")
+                    k6.metric("Avg win", f"₹{(_wins['net_pnl'].mean() if len(_wins) else 0):+,.0f}")
+                    k7.metric("Avg loss", f"₹{(_loss['net_pnl'].mean() if len(_loss) else 0):+,.0f}")
+                    k8.metric("Best trade", f"₹{(_closed['net_pnl'].max() if _n else 0):+,.0f}")
+                    k9.metric("Worst trade", f"₹{(_closed['net_pnl'].min() if _n else 0):+,.0f}")
                     k10.metric("Open now", int((_v["status"] == "OPEN").sum()))
 
                     if _n:
                         st.markdown("##### How reliable are the signals? (closed trades)")
                         def _grp(frame, key):
-                            g = frame.groupby(key).agg(Trades=("pnl", "size"), Wins=("pnl", lambda x: int((x > 0).sum())),
-                                                       NetPnL=("pnl", "sum"), AvgPnL=("pnl", "mean"),
+                            g = frame.groupby(key).agg(Trades=("net_pnl", "size"), Wins=("net_pnl", lambda x: int((x > 0).sum())),
+                                                       NetPnL=("net_pnl", "sum"), AvgPnL=("net_pnl", "mean"),
                                                        PredictedWin=("win_probability", "mean")).reset_index()
                             g["ActualWin"] = g["Wins"] / g["Trades"]
                             g["Edge"] = g["ActualWin"] - g["PredictedWin"]
@@ -5648,19 +5716,20 @@ if __name__ == "__main__":
                             _cc1.markdown("**By quality score**")
                             _cc1.dataframe(_bq.style.format(_fmt, na_rep="-"), width="stretch", hide_index=True)
                         _closed["exit_reason"] = _closed["exit_reason"].fillna("n/a")
-                        _be = _closed.groupby("exit_reason").agg(Trades=("pnl", "size"), NetPnL=("pnl", "sum")).reset_index().rename(columns={"exit_reason": "Exit reason"})
+                        _be = _closed.groupby("exit_reason").agg(Trades=("net_pnl", "size"), NetPnL=("net_pnl", "sum")).reset_index().rename(columns={"exit_reason": "Exit reason"})
                         _cc2.markdown("**By exit reason**")
                         _cc2.dataframe(_be.style.format({"NetPnL": "₹{:+,.0f}"}), width="stretch", hide_index=True)
 
-                        _daily = _closed.assign(Day=_closed["exit_dt"].dt.date.fillna(_closed["date"])).groupby("Day")["pnl"].sum()
-                        st.markdown("##### Daily P&L")
+                        _daily = _closed.assign(Day=_closed["exit_dt"].dt.date.fillna(_closed["date"])).groupby("Day")["net_pnl"].sum()
+                        st.markdown("##### Daily net P&L (after charges)")
                         st.bar_chart(_daily)
 
                     st.markdown("##### All trades")
                     _t = pd.DataFrame({
                         "Date": _v["date"], "Entry time": _v["entry_dt"].dt.strftime("%H:%M:%S"),
                         "Symbol": _v["symbol_short"], "Side": _v["action"], "Qty": _v["quantity"],
-                        "Entry": _v["entry_price"], "Exit": _v["exit_price"], "P&L": _v["pnl"].where(_v["status"] == "CLOSED"),
+                        "Entry": _v["entry_price"], "Exit": _v["exit_price"], "Gross": _v["pnl"].where(_v["status"] == "CLOSED"),
+                        "Charges": _v["charges_est"], "Net": _v["net_pnl"], "R": _v["r_multiple"],
                         "P&L %": (_v["pnl"] / (_v["quantity"] * _v["entry_price"]) * 100).where(_v["status"] == "CLOSED"),
                         "Exit time": _v["exit_dt"].dt.strftime("%H:%M:%S"),
                         "Held (min)": ((_v["exit_dt"] - _v["entry_dt"]).dt.total_seconds() / 60).round(0),
@@ -5670,7 +5739,8 @@ if __name__ == "__main__":
                         "R:R": _v["risk_reward"], "Vol ratio": _v["volume_ratio"], "RSI": _v["rsi"],
                         "Universe": _v["universe"], "Data": _v["data_source"],
                     })
-                    st.dataframe(_t.style.format({"Entry": "₹{:,.2f}", "Exit": "₹{:,.2f}", "P&L": "₹{:+,.2f}", "P&L %": "{:+.2f}%",
+                    st.dataframe(_t.style.format({"Entry": "₹{:,.2f}", "Exit": "₹{:,.2f}", "Gross": "₹{:+,.2f}", "P&L %": "{:+.2f}%",
+                                                  "Charges": "₹{:,.2f}", "Net": "₹{:+,.2f}", "R": "{:+.2f}",
                                                   "Confidence": "{:.0%}", "Win prob": "{:.0%}", "Quality": "{:.0f}", "R:R": "{:.2f}",
                                                   "Vol ratio": "{:.1f}x", "RSI": "{:.1f}"}, na_rep="-"),
                                  width="stretch", hide_index=True)
@@ -5734,7 +5804,8 @@ if __name__ == "__main__":
                             st.caption("None so far.")
                     st.download_button("⬇️ Download this list (CSV)", _show[["signal"] + _cols].to_csv(index=False).encode("utf-8"),
                                        file_name=f"rsi_extremes_{_sel_date}.csv", mime="text/csv", key="rsi_dl")
-                st.caption("RSI is the 15-minute RSI(14) at scan time. 'Most extreme RSI' is the lowest (oversold) or highest (overbought) value seen that day.")
+                st.caption("RSI is the RSI(14) of the last closed 15-minute candle at scan time (compare with that candle on your chart); "
+                           "price is the latest price when seen. 'Most extreme RSI' is the lowest (oversold) or highest (overbought) value that day.")
 
             # Tab 6: Backtest
         except Exception as _tab_e:
@@ -5745,7 +5816,8 @@ if __name__ == "__main__":
             with tabs[5]:
                 st.subheader("🔍 Strategy Backtesting")
             
-                st.info("This feature requires more complex backtesting implementation. Currently showing strategy performance.")
+                st.info("The 'historical win %' used by the scanner replays each strategy on recent closed candles with the same "
+                        "entry window and exits as paper trading, counting a win only after charges. Below: your paper results by strategy.")
             
                 # Show strategy performance
                 strategy_perf = []
@@ -5760,7 +5832,7 @@ if __name__ == "__main__":
                                 "Trades": perf["trades"],
                                 "Wins": perf["wins"],
                                 "Win Rate": f"{win_rate:.1%}",
-                                "Total P&L": f"₹{perf['pnl']:+.2f}",
+                                "Net P&L": f"₹{perf['pnl']:+.2f}",
                                 "Avg P&L/Trade": f"₹{perf['pnl']/perf['trades']:.2f}" if perf["trades"] > 0 else "₹0.00"
                             })
             
@@ -5820,14 +5892,16 @@ if __name__ == "__main__":
             
                 if high_acc_scan_btn:
                     with st.spinner(f"Scanning {universe} with high-accuracy strategies..."):
-                        high_acc_signals = trader.generate_quality_signals(
+                        st.session_state["high_acc_signals"] = trader.generate_quality_signals(
                             universe, 
                             max_scan=50 if universe == "All Stocks" else max_scan,
                             min_confidence=min_high_acc_confidence/100.0,
                             min_score=min_high_acc_score,
                             use_high_accuracy=True
                         )
-                
+
+                high_acc_signals = st.session_state.get("high_acc_signals", [])
+                if True:
                     if high_acc_signals:
                         st.success(f"🎯 Found {len(high_acc_signals)} high-confidence signals!")
                     
@@ -5868,36 +5942,17 @@ if __name__ == "__main__":
                                 </div>
                                 """, unsafe_allow_html=True)
                     # Quick execution buttons for high accuracy signals
-                    if "high_acc_signals" in locals() and high_acc_signals:
+                    if high_acc_signals:
                         st.subheader("Quick Execution")
                         exec_cols = st.columns(3)
                         for idx, signal in enumerate(high_acc_signals[:6]):
                             with exec_cols[idx % 3]:
-                                import uuid
-                                unique_key = f"high_acc_exec_{signal['symbol']}_{idx}_{str(uuid.uuid4())[:8]}"
-                                if st.button(
-                                    f"{signal['action']} {signal['symbol'].replace('.NS', '')}",
-                                    key=unique_key, use_container_width=True
-                                ):
-                                    try:
-                                        data15 = trader.data_manager.get_stock_data(signal["symbol"], "15m")
-                                        atr_val = data15["ATR"].iloc[-1] if "ATR" in data15.columns else signal["entry"] * 0.01
-                                    except Exception:
-                                        atr_val = signal["entry"] * 0.01
-                                    qty = trader.data_manager.calculate_optimal_position_size(
-                                        signal["symbol"], signal.get("win_probability", 0.75), signal.get("risk_reward", 2.0),
-                                        trader.cash, signal["entry"], atr_val, stop_loss=signal.get("stop_loss")
-                                    )
-                                    success, msg = trader.execute_trade(
-                                        symbol=signal["symbol"], action=signal["action"], quantity=qty, price=signal["entry"],
-                                        stop_loss=signal.get("stop_loss"), target=signal.get("target"),
-                                        win_probability=signal.get("win_probability", 0.75), strategy=signal.get("strategy"),
-                                        is_demo_data=signal.get("is_demo", False)
-                                    )
-                                    if success:
-                                        st.success(msg)
-                                        st.rerun()
-    
+                                if st.button(f"{signal['action']} {signal['symbol'].replace('.NS', '')}",
+                                             key=f"high_acc_exec_{signal['symbol']}_{signal.get('strategy')}_{idx}",
+                                             width='stretch'):
+                                    success, msg = trader.execute_signal(signal)
+                                    (st.success if success else st.error)(msg)
+
         # Tab 9: Kite Live Charts (NEW TAB)
         except Exception as _tab_e:
             with tabs[7]:
