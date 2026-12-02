@@ -1975,12 +1975,21 @@ def session_vwap(df):
     return cum_tp_vol / cum_vol.replace(0, np.nan)
 
 def rsi(series, period=14):
-    delta = series.diff()
-    gain = delta.clip(lower=0).rolling(window=period).mean()
-    loss = (-delta.clip(upper=0)).rolling(window=period).mean()
-    rs = gain / loss.replace(0, np.nan)
-    rs = rs.fillna(0)
-    return 100 - (100 / (1 + rs))
+    """Wilder's RSI (the TradingView / Kite chart method): the first average is a simple mean of `period`
+    changes, then each new bar is smoothed as (previous * (period - 1) + current) / period."""
+    delta = series.diff().to_numpy(dtype=float)
+    valid = np.flatnonzero(~np.isnan(delta))
+    out = np.full(len(delta), np.nan)
+    if len(valid) >= period:
+        def wilder(values):
+            seeded = np.concatenate(([values[:period].mean()], values[period:]))
+            return pd.Series(seeded).ewm(alpha=1.0 / period, adjust=False).mean().to_numpy()
+        gain = wilder(np.clip(delta[valid], 0, None))
+        loss = wilder(np.clip(-delta[valid], 0, None))
+        total = gain + loss
+        # all gains -> 100, all losses -> 0, no movement at all -> 50
+        out[valid[period - 1:]] = np.where(total > 0, 100 * gain / np.where(total > 0, total, 1), 50.0)
+    return pd.Series(out, index=series.index)
 
 def calculate_atr(high, low, close, period=14):
     tr1 = high - low
