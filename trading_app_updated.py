@@ -4902,6 +4902,55 @@ def _oc_state():
     return ss.setdefault("oc", {"contracts": {}, "prev_oi": {}, "snap": oc.SnapshotStore(), "window": {}, "last": {}})
 
 
+OC_SIGNAL_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "option_call_history.json")
+
+
+def _render_call_book(book, index, now_ist):
+    """Trade calls: open call card(s) with entry / stop / targets / exit rules, and the call history."""
+    st.markdown("**Trade calls: BUY options, 9:30 AM to 3:00 PM (a strike is never repeated on the same day)**")
+    if not oc.in_call_window(now_ist):
+        st.caption("Outside the 9:30 AM to 3:00 PM IST window: no new calls are issued. History is shown below.")
+    for sig in book.open_calls(index):
+        ltp = sig.get("last_ltp") or sig["entry"]
+        pnl = (ltp - sig["entry"]) * sig["lot"]
+        tone = "#16a34a" if sig["type"] == "CE" else "#dc2626"
+        side = "above" if sig["direction"] == "BEARISH" else "below"
+        st.markdown(
+            f"<div style='padding:12px 16px;border-left:4px solid {tone};background:#161c26;border-radius:6px;margin:6px 0'>"
+            f"<b style='color:{tone};font-size:17px'>BUY {sig['type']} {sig['symbol']}</b> "
+            f"&nbsp; <span style='color:#93a0b4'>issued {sig['time']} · {sig['zone']} · {sig['strength']} · {sig['basis']}</span><br>"
+            f"<b>Entry</b> {sig['entry']:.2f} &nbsp;|&nbsp; <b>SL</b> {sig['sl_now']:.2f}"
+            f"{' (moved to cost)' if sig['t1_hit'] else ''} &nbsp;|&nbsp; <b>T1</b> {sig['t1']:.2f} &nbsp;|&nbsp; "
+            f"<b>T2</b> {sig['t2']:.2f} &nbsp;|&nbsp; LTP {ltp:.2f} &nbsp;|&nbsp; "
+            f"<b style='color:{'#16a34a' if pnl >= 0 else '#dc2626'}'>{pnl:+,.0f} per lot</b><br>"
+            f"<span style='color:#93a0b4'>Exit if: premium hits SL or T2 · {index} goes {side} {sig['spot_invalid']:,.0f} · "
+            f"build-up turns the other way · 3:00 PM. At T1 take part profit and move the stop to cost.</span></div>",
+            unsafe_allow_html=True)
+    if not book.open_calls(index):
+        st.caption("No open call on this index. A call appears when the build-up holds one direction "
+                   f"(Moderate or Strong) for {oc.CALL_CONFIRM_S // 60} minutes inside the window.")
+
+    all_days = st.checkbox("Show history of all days", value=False, key="oc_hist_all")
+    hist = book.history(None if all_days else now_ist.date())
+    stt = book.stats(None if all_days else now_ist.date())
+    m = st.columns(4)
+    m[0].metric("Calls", len(hist))
+    m[1].metric("Closed / wins", f"{stt['closed']} / {stt['wins']}")
+    m[2].metric("Open", stt["open"])
+    m[3].metric("Net per lot (closed)", f"{stt['pnl_per_lot']:+,.0f}")
+    if len(hist):
+        cols = {"date": "Date", "time": "Time", "index": "Index", "symbol": "Contract", "zone": "Zone", "strength": "Strength",
+                "entry": "Entry", "sl": "SL", "t1": "T1", "t2": "T2", "spot_entry": "Spot at entry",
+                "spot_invalid": "Index SL", "status": "Status", "exit_price": "Exit", "exit_time": "Exit time",
+                "pnl_per_lot": "P&L per lot"}
+        table = hist[[c for c in cols if c in hist.columns]].rename(columns=cols)
+        st.dataframe(table, hide_index=True, width="stretch", height=min(60 + 36 * len(table), 420))
+    else:
+        st.caption("No calls yet.")
+    st.caption("Calls are tracked only while this tab is open and refreshing; stops and targets are checked against the "
+               "latest price at each refresh, so a fast spike between refreshes can be missed. Paper analysis, not advice.")
+
+
 def render_option_chain_tab(kite_mgr):
     st.subheader("Index option chain: NIFTY and SENSEX")
     if not (kite_mgr.is_authenticated and kite_mgr.kite is not None):
@@ -4970,6 +5019,10 @@ def render_option_chain_tab(kite_mgr):
 
     shown = chain_all[(chain_all["strike"] >= atm - n_show * cfg["step"]) & (chain_all["strike"] <= atm + n_show * cfg["step"])]
     view = oc.analyze(chain_all, spot, spot_q["change_pct"], atm, cfg["step"])
+    book = state.setdefault("book", oc.SignalBook(OC_SIGNAL_FILE))
+    now_ist = now_indian()
+    book.update(index, chain_all, spot, view, now_ist)
+    book.maybe_issue(index, expiry, view, chain_all, spot, atm, cfg["step"], now_ist)
     have_int = view["intraday_score"] is not None
     intraday = (basis == "Intraday") and have_int
     bcol = "i_buildup" if intraday else "buildup"
@@ -5005,6 +5058,9 @@ def render_option_chain_tab(kite_mgr):
         st.info(f"No directional edge in the open-interest build-up right now. Range: {sup_txt} to {res_txt}.")
     st.caption("BUY ideas risk the premium paid. SHORT ideas are option writing: they need margin and can lose far more than "
                "the premium collected. The paper engine trades cash stocks only; index options are shown for analysis.")
+
+    # ---- timed trade calls with history
+    _render_call_book(book, index, now_ist)
 
     # ---- build-up summary and chart
     left, right = st.columns([1, 1])
