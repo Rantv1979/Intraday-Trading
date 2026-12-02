@@ -41,6 +41,8 @@ import json
 import traceback
 from datetime import timedelta
 import threading
+import backtest_gate as bg      # pre-trade backtest gate (pure maths, unit tested)
+import option_chain as oc      # NIFTY / SENSEX option-chain analytics from Kite
 
 # ------------------------------------------------------------------
 # Robust Yahoo Finance access layer.
@@ -248,7 +250,8 @@ AUTO_EXEC_MIN_QUALITY = 65
 # Backtest win-rate gate. The old 0.65 gate was inconsistent with the engine itself: it simulates a 2R target
 # vs 1R stop (break-even win rate ~33%), and every standard strategy's prior (0.52-0.62) is BELOW 0.65, so
 # standard strategies could essentially never pass. 0.45 at 2:1 payoff is still clearly positive expectancy.
-MIN_HIST_WINRATE = 0.38
+MIN_HIST_WINRATE = bg.BT_MIN_WIN_RATE   # kept in step with the pre-trade backtest gate
+BT_SLIPPAGE_PCT = 0.0005        # 0.05% adverse slippage per fill in the backtest (entry and non-target exits)
 # Stop = LIVE_STOP_ATR x ATR(15m); target = LIVE_RR x risk. The walk-forward backtest uses the SAME numbers, so the
 # 'Historical Win %' shown for a signal describes the trade that is actually placed. LIVE_RR is just above 2.5 so
 # rounding to paise on low-priced stocks cannot push a signal under the strategies' 2.5 minimum.
@@ -573,7 +576,7 @@ class KiteConnectManager:
             self._fail_count = 0
             self.stats["paused after repeated errors"] += 1
 
-    def fetch_candles(self, symbol, interval="15m", days=None):
+    def fetch_candles(self, symbol, interval="15m", days=None, ttl=None):
         """OHLCV DataFrame (Open/High/Low/Close/Volume, IST-aware index) from Kite, or None."""
         if not (self.is_authenticated and self.kite is not None):
             self.stats["not authenticated"] += 1
@@ -590,7 +593,7 @@ class KiteConnectManager:
             return None
         days = days or self.LOOKBACK_DAYS.get(interval, 7)
         key = (token, ki, days)
-        ttl = 900 if interval == "1h" else 30
+        ttl = ttl or (900 if interval == "1h" else 30)
         cached = self._candle_cache.get(key)
         if cached and time.time() - cached[0] < ttl:
             return cached[1].copy()
@@ -2225,11 +2228,11 @@ class EnhancedDataManager:
             return "yahoo"
         return "auto"
 
-    def _kite_candles(self, symbol, interval, days=None):
+    def _kite_candles(self, symbol, interval, days=None, ttl=None):
         if self._data_mode() == "yahoo":
             return None
         try:
-            return self.kite_manager.fetch_candles(symbol, interval, days)
+            return self.kite_manager.fetch_candles(symbol, interval, days, ttl)
         except Exception as e:
             logger.error(f"kite candles failed {symbol}: {e}")
             return None
@@ -2403,6 +2406,10 @@ class EnhancedDataManager:
         except Exception:
             pass
 
+        return self._add_indicators(df, symbol, interval, source)
+
+    def _add_indicators(self, df, symbol, interval, source):
+        """Indicator columns used by the strategies. Shared by live scans and the pre-trade backtest."""
         # Enhanced Indicators with 15min focus
         df["EMA8"] = ema(df["Close"], 8)
         df["EMA21"] = ema(df["Close"], 21)
@@ -2496,18 +2503,47 @@ class EnhancedDataManager:
         df.attrs["source"] = "demo"
         return df
 
-    def get_historical_accuracy(self, symbol, strategy):
-        """
-        Real walk-forward historical accuracy (see RealBacktestEngine), not a
-        hardcoded lookup table. Falls back to a clearly-labeled prior
-        estimate if live data isn't available for this symbol.
-        """
+    def get_backtest_frame(self, symbol):
+        """BT_LOOKBACK_DAYS of closed 15m candles with indicators, for the pre-trade backtest. Cached for hours
+        (history does not change intraday). Kite first; Yahoo only if the data source setting allows it."""
+        if not hasattr(self, "_bt_frames"):
+            self._bt_frames = {}
+        key = (symbol, self._data_mode(), now_indian().date())
+        hit = self._bt_frames.get(key)
+        if hit and time.time() - hit[0] < hit[2]:
+            return hit[1]
+        df, source = None, None
+        k = self._kite_candles(symbol, "15m", bg.BT_LOOKBACK_DAYS, ttl=6 * 3600)
+        if k is not None and len(k) >= 200:
+            df, source = k, "kite"
+        elif self._data_mode() != "kite":
+            y = self._fetch_yf(symbol, "60d", "15m")
+            if y is not None and len(y) >= 200:
+                y = flatten_yf_columns(y)
+                df = y.rename(columns={c: str(c).capitalize() for c in y.columns})[["Open", "High", "Low", "Close", "Volume"]].dropna()
+                source = "yahoo"
+        frame, ttl = None, 300          # a failed fetch is retried after 5 minutes, not hammered
+        if df is not None and len(df) >= 200:
+            frame = closed_candles(self._add_indicators(df.copy(), symbol, "15m", source), "15m")
+            ttl = 6 * 3600
+        if len(self._bt_frames) > 300:
+            self._bt_frames.clear()
+        self._bt_frames[key] = (time.time(), frame, ttl)
+        return frame
+
+    def get_backtest_gate(self, symbol, strategy):
+        """bg.GateResult for this stock + strategy. Fail-closed: any error means NOT passed."""
         try:
-            data = self.get_signal_data(symbol)
-            return self.backtest_engine.calculate_historical_accuracy(symbol, strategy, data)
+            return self.backtest_engine.gate(symbol, strategy, self.get_backtest_frame(symbol))
         except Exception as e:
-            logger.error(f"get_historical_accuracy failed for {symbol}/{strategy}: {e}")
-            return RealBacktestEngine.PRIOR_ESTIMATES.get(strategy, 0.65)
+            logger.error(f"backtest gate failed for {symbol}/{strategy}: {e}")
+            return bg.GateResult(False, f"backtest error: {type(e).__name__}")
+
+    def get_historical_accuracy(self, symbol, strategy):
+        """Measured win rate of this strategy on this stock (60-day replay, after charges and slippage) when the
+        backtest gate passes; 0.0 when it does not, so the scanner's win-rate check rejects the signal."""
+        res = self.get_backtest_gate(symbol, strategy)
+        return res.win_rate if res.passed else 0.0
 
 
     def calculate_market_profile_signals(self, symbol):
@@ -2633,27 +2669,16 @@ class RealBacktestEngine:
     Each candle sees only information that existed when it closed (support/resistance are recomputed per candle;
     the 1h trend is the one already complete at that time).
 
-    Remaining differences from live: exits are checked on 15m candles (live uses 5m), if one candle touches both
-    stop and target the stop is assumed first, fills have no slippage, and the quality filter is not applied.
-    The history is short (about 7-10 sessions), so thin samples are blended with a prior estimate.
+    Remaining differences from live: exits are checked on 15m candles (live uses 5m), and if one candle touches
+    both stop and target the stop is assumed first (conservative). Fills include BT_SLIPPAGE_PCT slippage and
+    charges. The quality filter is not applied. History is BT_LOOKBACK_DAYS (60) days; there are NO hard-coded
+    prior win rates any more: with too little evidence the gate says no.
     """
 
-    MIN_TRADES_FOR_TRUST = 15   # below this, blend towards the static prior
-
-    # Conservative PRIOR estimates used only (a) blended in when the sample is small, or (b) as a fallback when
-    # data is unavailable. They are NOT measured accuracy.
-    PRIOR_ESTIMATES = {
-        "Multi_Confirmation": 0.70, "Enhanced_EMA_VWAP": 0.68, "Volume_Breakout": 0.65,
-        "RSI_Divergence": 0.62, "MACD_Trend": 0.60, "EMA_VWAP_Confluence": 0.62,
-        "RSI_MeanReversion": 0.58, "Bollinger_Reversion": 0.55, "MACD_Momentum": 0.60,
-        "Support_Resistance_Breakout": 0.60, "EMA_VWAP_Downtrend": 0.62,
-        "RSI_Overbought": 0.55, "Bollinger_Rejection": 0.53, "MACD_Bearish": 0.58,
-        "Trend_Reversal": 0.52,
-    }
-
     def __init__(self):
-        self.historical_results = {}   # cache: (symbol, strategy, n_bars) -> result dict
-        self.cache_ttl_seconds = 900    # recompute at most every 15 minutes per symbol/strategy
+        self.gate_cache = {}    # (symbol, strategy, date) -> (computed_at, GateResult, ttl)
+        self.gate_log = {}      # (symbol, strategy) -> latest gate result (shown in the Backtest tab)
+        self.pool_by = {}       # strategy -> {symbol: (trades, sum of net R)}
 
     @staticmethod
     def _entry_condition(strategy, row, prev_rsi, support=None, resistance=None):
@@ -2678,9 +2703,25 @@ class RealBacktestEngine:
             bb_lower, bb_upper = row.get("BB_Lower", None), row.get("BB_Upper", None)
             htf_trend = row.get("HTF_Trend", 0)
 
-            if strategy in ("EMA_VWAP_Confluence", "Enhanced_EMA_VWAP"):
+            if strategy == "EMA_VWAP_Confluence":
                 if ema8 > ema21 > ema50 and close > vwap and adx_val > 25 and htf_trend == 1:
                     return "BUY"
+            # The three high-accuracy strategies below mirror generate_high_accuracy_signals exactly (same
+            # thresholds), so the backtest replays the rule that is actually traded.
+            if strategy == "Multi_Confirmation":
+                if (ema8 > ema21 > ema50 and close > vwap and 50 < rsi_val < 70 and vol_avg and vol > vol_avg * 1.5
+                        and adx_val > 25 and macd_line > macd_signal):
+                    return "BUY"
+            if strategy == "Enhanced_EMA_VWAP":
+                if (vwap and abs(close - vwap) / vwap < 0.02 and ema8 > ema21 and vol_avg and vol > vol_avg * 1.3
+                        and 45 < rsi_val < 65):
+                    return "BUY" if ema21 > ema50 else "SELL"
+            if strategy == "Volume_Breakout":
+                if vol_avg and vol > vol_avg * 2.0:
+                    if close > resistance and rsi_val < 70:
+                        return "BUY"
+                    if close < support and rsi_val > 30:
+                        return "SELL"
             if strategy == "RSI_MeanReversion":
                 if rsi_val < 30 and close > support and rsi_val > 25:
                     return "BUY"
@@ -2702,7 +2743,7 @@ class RealBacktestEngine:
             if strategy == "MACD_Bearish":
                 if macd_line < macd_signal and ema8 < ema21 and close < vwap:
                     return "SELL"
-            if strategy in ("Support_Resistance_Breakout", "Volume_Breakout"):
+            if strategy == "Support_Resistance_Breakout":
                 if vol_avg and vol > vol_avg * 1.5:
                     if close > resistance:
                         return "BUY"
@@ -2768,77 +2809,80 @@ class RealBacktestEngine:
             price, reason = float(df["Close"].iat[exit_idx]), "EOD_AUTO_CLOSE"
         else:
             return None
-        econ = trade_economics({"action": action, "quantity": qty, "entry_price": entry_price,
-                                "initial_stop": stop}, exit_price=price)
-        return {"net_r": econ["r"], "reason": reason, "exit_idx": exit_idx, "both_touched": res["both_touched"]}
+        # slippage: the entry fills worse than the signal price, and every exit except a resting target order too
+        slip = BT_SLIPPAGE_PCT
+        buy = action == "BUY"
+        fill_in = entry_price * (1 + slip if buy else 1 - slip)
+        fill_out = price if reason == "TARGET" else price * (1 - slip if buy else 1 + slip)
+        econ = trade_economics({"action": action, "quantity": qty, "entry_price": fill_in,
+                                "initial_stop": stop}, exit_price=fill_out)
+        if econ["r"] is None:
+            return None
+        return {"net_r": econ["r"], "reason": reason, "exit_idx": exit_idx, "both_touched": res["both_touched"],
+                "entry_time": times[entry_idx], "net": econ["net"]}
+
+    SR_STRATEGIES = {"RSI_MeanReversion", "RSI_Overbought", "Support_Resistance_Breakout", "Volume_Breakout"}
+
+    def simulate(self, strategy, data):
+        """Replay one strategy over the candles with the live entry window, exits, charges and slippage.
+        One position at a time. Returns the chronological list of simulated trades."""
+        df = data.copy()
+        df["Vol_Avg"] = df["Volume"].rolling(20).mean()
+        times = _ist_index(df.index)
+        needs_sr = strategy in self.SR_STRATEGIES
+        results, busy_until, warmup = [], -1, 55     # warm-up lets EMA50/ADX settle
+        for i in range(warmup, len(df) - 1):
+            if i <= busy_until:
+                continue
+            decided = times[i] + pd.Timedelta(minutes=15)
+            if not (TRADE_WINDOW_START <= decided.time() <= TRADE_WINDOW_END):
+                continue
+            row = df.iloc[i]
+            support, resistance = self._point_in_time_support_resistance(df, i) if needs_sr else (None, None)
+            action = self._entry_condition(strategy, row, df["RSI14"].iloc[i - 1], support=support, resistance=resistance)
+            if action is None:
+                continue
+            res = self._simulate_forward(df, times, i, action, float(row["Close"]), row.get("ATR", None))
+            if res is None:
+                continue
+            results.append(res)
+            busy_until = res["exit_idx"]
+        return results
+
+    def pool_stats(self, strategy, exclude_symbol=None):
+        """Evidence for the strategy across all stocks tested so far (other than exclude_symbol)."""
+        n = tot = 0
+        for sym, (cnt, sum_r) in self.pool_by.get(strategy, {}).items():
+            if sym != exclude_symbol:
+                n += cnt
+                tot += sum_r
+        return {"trades": n, "expectancy_r": (tot / n) if n else 0.0}
+
+    def gate(self, symbol, strategy, data):
+        """THE pre-trade backtest gate. Returns bg.GateResult; cached per stock + strategy for the day."""
+        key = (symbol, strategy, now_indian().date())
+        hit = self.gate_cache.get(key)
+        if hit and time.time() - hit[0] < hit[2]:
+            return hit[1]
+        ttl = 6 * 3600
+        if data is None or len(data) < 200 or bool(getattr(data, "attrs", {}).get("is_demo", False)):
+            res, ttl = bg.GateResult(False, "no real 60-day history available"), 300
+        else:
+            trades = self.simulate(strategy, data)
+            res = bg.evaluate(trades, self.pool_stats(strategy, exclude_symbol=symbol))
+            self.pool_by.setdefault(strategy, {})[symbol] = (len(trades), sum(t["net_r"] for t in trades))
+        self.gate_cache[key] = (time.time(), res, ttl)
+        self.gate_log[(symbol, strategy)] = dict(res.as_dict(), symbol=symbol, strategy=strategy,
+                                                 checked=now_indian().strftime("%d %b %H:%M"))
+        return res
 
     def calculate_historical_accuracy(self, symbol, strategy, data):
-        """Share of simulated trades that were positive after charges (see the class notes).
-        Use get_last_stats() for trades, wins, average net R and exit reasons."""
-        try:
-            if data is None or len(data) < 60 or bool(getattr(data, "attrs", {}).get("is_demo", False)):
-                return self.PRIOR_ESTIMATES.get(strategy, 0.6)
+        """Kept for compatibility: measured win rate if the gate passes, else 0.0 (never a hard-coded prior)."""
+        res = self.gate(symbol, strategy, data)
+        return res.win_rate if res.passed else 0.0
 
-            last_ts = data.index[-1]
-            cache_key = (symbol, strategy, len(data))
-            cached = self.historical_results.get(cache_key)
-            if cached and cached["last_ts"] == last_ts and (time.time() - cached["computed_at"]) < self.cache_ttl_seconds:
-                return cached["win_rate"]
-
-            df = data.copy()
-            df["Vol_Avg"] = df["Volume"].rolling(20).mean()
-            times = _ist_index(df.index)
-
-            results = []
-            busy_until = -1
-            warmup = 55  # let EMA50/ADX/etc. stabilize before trusting a signal
-            for i in range(warmup, len(df) - 1):
-                if i <= busy_until:
-                    continue          # the previous simulated trade is still open
-                decided = times[i] + pd.Timedelta(minutes=15)
-                if not (TRADE_WINDOW_START <= decided.time() <= TRADE_WINDOW_END):
-                    continue
-                row = df.iloc[i]
-                prev_rsi = df["RSI14"].iloc[i - 1]
-                support, resistance = self._point_in_time_support_resistance(df, i)
-                action = self._entry_condition(strategy, row, prev_rsi, support=support, resistance=resistance)
-                if action is None:
-                    continue
-                res = self._simulate_forward(df, times, i, action, float(row["Close"]), row.get("ATR", None))
-                if res is None:
-                    continue
-                results.append(res)
-                busy_until = res["exit_idx"]
-
-            total = len(results)
-            wins = sum(1 for r in results if r["net_r"] > 0)
-            prior = self.PRIOR_ESTIMATES.get(strategy, 0.6)
-            if total == 0:
-                win_rate = prior
-            elif total < self.MIN_TRADES_FOR_TRUST:
-                weight = total / self.MIN_TRADES_FOR_TRUST      # thin sample: simple shrinkage towards the prior
-                win_rate = weight * wins / total + (1 - weight) * prior
-            else:
-                win_rate = wins / total
-            win_rate = max(0.3, min(0.9, win_rate))
-
-            exits = {}
-            for r in results:
-                exits[r["reason"]] = exits.get(r["reason"], 0) + 1
-            self.historical_results[cache_key] = {
-                "win_rate": win_rate, "trades": total, "wins": wins, "losses": total - wins,
-                "same_bar_collisions": sum(1 for r in results if r["both_touched"]),
-                "expectancy_r": (sum(r["net_r"] for r in results) / total) if total else None,
-                "exits": exits, "last_ts": last_ts, "computed_at": time.time(),
-            }
-            return win_rate
-        except Exception as e:
-            logger.error(f"Backtest failed for {symbol}/{strategy}: {e}")
-            return self.PRIOR_ESTIMATES.get(strategy, 0.6)
-
-    def get_last_stats(self, symbol, strategy, n_bars):
-        """Expose trade count/wins/losses/collisions/expectancy for UI display."""
-        return self.historical_results.get((symbol, strategy, n_bars))
+    def gate_table(self):
+        return pd.DataFrame(list(self.gate_log.values()))
 
 
 # Enhanced Multi-Strategy Trading Engine with ALL NEW features
@@ -3132,6 +3176,12 @@ class MultiStrategyIntradayTrader:
         # SAFETY: never trade on synthetic/demo price data (randomly generated, only so the UI has something to show)
         if is_demo_data:
             return False, "Blocked: underlying data is synthetic/demo (live feed unavailable) — no trade placed"
+        # PRE-TRADE BACKTEST GATE: a strategy trades a stock only if its 60-day replay on that stock shows a
+        # positive edge after charges and slippage. Fail-closed. ("Manual" has no strategy to replay.)
+        if strategy and strategy != "Manual":
+            gate = self.data_manager.get_backtest_gate(symbol, strategy)
+            if not gate.passed:
+                return False, f"Blocked by backtest gate: {gate.reason}"
 
         self.reset_daily_counts()
         if symbol in self.positions:
@@ -4177,6 +4227,21 @@ class MultiStrategyIntradayTrader:
                 rejected_rows.append(self._signal_row(s, "REJECTED", "below minimum confidence / score"))
         signals = kept
         diag["after min confidence/score"] = len(signals)
+
+        # Pre-trade backtest gate: replay each surviving signal's strategy on that stock's last 60 days
+        validated = []
+        for s in signals:
+            g = self.data_manager.get_backtest_gate(s["symbol"], s.get("strategy"))
+            if g.passed:
+                s["bt_trades"], s["bt_win_pct"] = g.trades, round(g.win_rate * 100)
+                s["bt_expectancy_r"], s["bt_pf"] = round(g.expectancy_r, 2), round(min(g.profit_factor, 99.0), 2)
+                validated.append(s)
+            else:
+                diag["blocked by backtest gate"] += 1
+                reject_reasons[f"backtest gate: {g.reason.split(' (')[0].split(' is ')[0]}"] += 1
+                rejected_rows.append(self._signal_row(s, "REJECTED", f"backtest gate: {g.reason}"))
+        signals = validated
+        diag["after backtest gate"] = len(signals)
         
         # Apply high-quality filtering (sidebar toggles are now actually wired in)
         if len(signals) > 0 and apply_filter:
@@ -4291,236 +4356,6 @@ class MultiStrategyIntradayTrader:
         self.last_auto_execution_time = time.time()
         return executed
 
-# Enhanced Kite Live Charts Function
-def create_kite_live_charts():
-    """Create simplified Kite Connect Live Charts without complex WebSocket"""
-    st.subheader("📈 Kite Connect Live Charts")
-    
-    # Initialize Kite Connect
-    kite_manager = get_shared_kite_manager()
-    
-    # Simple login
-    if not kite_manager.is_authenticated:
-        st.info("Kite Connect authentication required for live charts.")
-        if kite_manager.login():
-            st.rerun()
-        return
-    
-    # Simple chart selection
-    selected_index = st.selectbox("Select Index", ["NIFTY 50", "BANKNIFTY", "FINNIFTY"])
-    
-    # Simple date range
-    col1, col2 = st.columns(2)
-    with col1:
-        interval = st.selectbox("Interval", ["minute", "5minute", "15minute", "30minute", "hour"])
-    with col2:
-        days_back = st.slider("Days Back", 1, 30, 7)
-    
-    if st.button("Load Chart Data", type="primary"):
-        try:
-            # Map symbols to NSE tokens
-            token_map = {
-                "NIFTY 50": 256265,
-                "BANKNIFTY": 260105,
-                "FINNIFTY": 257801
-            }
-            
-            token = token_map.get(selected_index)
-            if token:
-                with st.spinner(f"Fetching data for {selected_index}..."):
-                    # Get data
-                    data = data_manager.get_kite_data(token, interval, days_back)
-                    
-                    if data is not None and len(data) > 0:
-                        # Create simple chart
-                        fig = go.Figure(data=[go.Candlestick(
-                            x=data.index,
-                            open=data['open'],
-                            high=data['high'],
-                            low=data['low'],
-                            close=data['close']
-                        )])
-                        
-                        fig.update_layout(
-                            title=f'{selected_index} Live Chart',
-                            xaxis_title='Time',
-                            yaxis_title='Price',
-                            height=500
-                        )
-                        
-                        st.plotly_chart(fig, use_container_width=True)
-                        
-                        # Show current stats
-                        current_price = data['close'].iloc[-1]
-                        prev_close = data['close'].iloc[-2] if len(data) > 1 else current_price
-                        change_pct = ((current_price - prev_close) / prev_close) * 100
-                        
-                        st.metric(f"Current {selected_index}", 
-                                f"₹{current_price:.2f}", 
-                                f"{change_pct:+.2f}%")
-                    else:
-                        st.error("Could not fetch data. Check Kite Connect permissions.")
-            else:
-                st.error("Invalid index selection")
-                
-        except Exception as e:
-            st.error(f"Error loading chart: {str(e)}")
-            st.info("Note: Kite Connect may require specific permissions for historical data.")
-    
-    with col2:
-        if st.button("Stop Live Chart", type="secondary", key="stop_kite_chart"):
-            kite_manager.stop_websocket()
-            st.session_state.kite_chart_active = False
-            st.success("WebSocket stopped")
-    
-    # Display live chart if active
-    if hasattr(st.session_state, 'kite_chart_active') and st.session_state.kite_chart_active:
-        token = st.session_state.kite_chart_token
-        placeholder = st.empty()
-        
-        # Display current candle data
-        candle = kite_manager.get_candle_data(token)
-        if candle:
-            st.subheader("Current Candle Data")
-            col1, col2, col3, col4 = st.columns(4)
-            with col1:
-                st.metric("Open", f"₹{candle['open']:.2f}")
-            with col2:
-                st.metric("High", f"₹{candle['high']:.2f}")
-            with col3:
-                st.metric("Low", f"₹{candle['low']:.2f}")
-            with col4:
-                st.metric("Close", f"₹{candle['close']:.2f}")
-            
-            # Create chart
-            fig = go.Figure()
-            
-            if chart_type == "Candlestick":
-                fig.add_trace(go.Candlestick(
-                    x=[candle['timestamp']],
-                    open=[candle['open']],
-                    high=[candle['high']],
-                    low=[candle['low']],
-                    close=[candle['close']],
-                    name='Price'
-                ))
-            else:
-                fig.add_trace(go.Scatter(
-                    x=[candle['timestamp']],
-                    y=[candle['close']],
-                    mode='lines',
-                    name='Price'
-                ))
-            
-            fig.update_layout(
-                title=f'{selected_index} Live Chart',
-                xaxis_title='Time',
-                yaxis_title='Price',
-                height=500,
-                template='plotly_dark'
-            )
-            
-            placeholder.plotly_chart(fig, use_container_width=True)
-            
-            # Auto-refresh every 5 seconds
-            time.sleep(5)
-            st.rerun()
-    
-    # Also show historical data option
-    st.subheader("Historical Data")
-    col1, col2 = st.columns(2)
-    with col1:
-        interval = st.selectbox("Interval", ["minute", "5minute", "15minute", "30minute", "hour", "day"], key="kite_interval")
-    with col2:
-        days = st.slider("Days", 1, 30, 7, key="kite_days")
-    
-    if st.button("Load Historical Data", key="load_kite_historical"):
-        try:
-            symbol = INDEX_SYMBOLS[selected_index]
-            quote = kite_manager.kite.quote([symbol])
-            if symbol in quote:
-                token = quote[symbol]["instrument_token"]
-                
-                with st.spinner("Fetching historical data..."):
-                    data = kite_manager.get_live_data(token, interval, days=days)
-                    
-                    if data is not None and len(data) > 0:
-                        st.success(f"✅ Loaded {len(data)} data points")
-                        
-                        # Create historical chart
-                        fig = go.Figure()
-                        
-                        if chart_type == "Candlestick":
-                            fig.add_trace(go.Candlestick(
-                                x=data.index,
-                                open=data['open'],
-                                high=data['high'],
-                                low=data['low'],
-                                close=data['close'],
-                                name='Price'
-                            ))
-                        else:
-                            fig.add_trace(go.Scatter(
-                                x=data.index,
-                                y=data['close'],
-                                mode='lines',
-                                name='Price'
-                            ))
-                        
-                        # Add moving averages
-                        data['EMA20'] = ema(data['close'], 20)
-                        data['EMA50'] = ema(data['close'], 50)
-                        
-                        fig.add_trace(go.Scatter(
-                            x=data.index,
-                            y=data['EMA20'],
-                            mode='lines',
-                            name='EMA20',
-                            line=dict(color='orange', width=1)
-                        ))
-                        
-                        fig.add_trace(go.Scatter(
-                            x=data.index,
-                            y=data['EMA50'],
-                            mode='lines',
-                            name='EMA50',
-                            line=dict(color='blue', width=1)
-                        ))
-                        
-                        fig.update_layout(
-                            title=f'{selected_index} Historical Chart',
-                            xaxis_title='Date',
-                            yaxis_title='Price',
-                            height=600,
-                            template='plotly_dark',
-                            showlegend=True
-                        )
-                        
-                        st.plotly_chart(fig, use_container_width=True)
-                        
-                        # Show statistics
-                        current_price = data['close'].iloc[-1]
-                        prev_close = data['close'].iloc[-2] if len(data) > 1 else current_price
-                        change = current_price - prev_close
-                        change_percent = (change / prev_close) * 100
-                        
-                        cols = st.columns(4)
-                        cols[0].metric("Current Price", f"₹{current_price:.2f}")
-                        cols[1].metric("Change", f"₹{change:+.2f}")
-                        cols[2].metric("Change %", f"{change_percent:+.2f}%")
-                        cols[3].metric("Period High", f"₹{data['high'].max():.2f}")
-                        
-                    else:
-                        st.error("No historical data available")
-            else:
-                st.error("Could not get instrument token")
-        except Exception as e:
-            st.error(f"Error loading historical data: {e}")
-
-# Enhanced Initialization with Error Handling
-# ============================================================================
-# TERMINAL DASHBOARD
-# ============================================================================
 TERMINAL_CSS = """
 <style>
 .term{--bg:#10141b;--head:#161c26;--line:#28303d;--ink:#e6e9ee;--mute:#93a0b4;--up:#4cc95a;--dn:#ff7b7c;--warn:#fbb315;--accent:#6aabf1;
@@ -4891,12 +4726,8 @@ def render_terminal_dashboard(trader):
             top = [[r[0][:5], r[1], r[2], r[3], r[6], r[4]] for r in rows]
             _term_html(term_panel("Latest signals", term_table(["Time", "Symbol", "Side", "Outcome", ">Quality", "Reason"], top, wrap=True),
                              f"newest {len(top)}"))
-        with st.expander("Signal tape with all recorded values"):
-            _term_html(term_panel("Signal tape", term_table(
-                ["Time", "Symbol", "Side", "Outcome", "Reason", "Detail", ">Quality", ">vs Nifty", "Prev day", ">Vol/time",
-                 ">Cost/risk", "Strategy", ">Scans"], rows)))
-            st.download_button("⬇️ Download today's signal log (CSV)", sig.to_csv(index=False).encode("utf-8"),
-                               file_name=f"signal_log_{today}.csv", mime="text/csv", key="signal_log_dl")
+        st.download_button("⬇️ Download today's signal log (CSV)", sig.to_csv(index=False).encode("utf-8"),
+                           file_name=f"signal_log_{today}.csv", mime="text/csv", key="signal_log_dl")
     else:
         _term_html(term_panel("Signals today", term_table([], [], "No signals logged today. They appear as the scanner runs.")))
 
@@ -4938,16 +4769,6 @@ def render_terminal_dashboard(trader):
         with tab:
             _breakdown_panel(title, frame, key, label)
 
-    # ---------------- filter lab (record only)
-    lab = filter_lab_rows(all_closed)
-    measured = int(all_closed["cost_risk_pct"].notna().sum()) if len(all_closed) else 0
-    rows = [[x["measure"], str(x["bucket"]), str(x["trades"]), f"{x['win']:.0%}", (_money(x["net"]), _tone(x["net"])),
-             (_val(x["avg_r"], "{:+.2f}"), _tone(x["avg_r"]))] for x in lab]
-    _term_html(term_panel("Filter lab (recorded only, blocks nothing)", term_table(
-        ["Measurement", "Bucket", ">Trades", ">Net wins", ">Net", ">Avg R"], rows,
-        "Values are recorded on new trades from now on."),
-        f"{measured} measured trades · wait for about 100 before changing rules"))
-
 
 def render_manual_execution(trader, signals):
     if not signals:
@@ -4962,7 +4783,9 @@ def render_manual_execution(trader, signals):
             name = s.get("strategy_name", s.get("strategy"))
             st.markdown(f"<div class='{css}'><strong>{_esc(s['symbol'].replace('.NS', ''))}</strong> - {s['action']} @ "
                         f"₹{s['entry']:.2f}<br>Strategy: {_esc(name)} | Quality: {quality}/100<br>"
-                        f"SL ₹{s['stop_loss']:.2f} | Target ₹{s['target']:.2f} | R:R {s.get('risk_reward', 0):.2f}</div>",
+                        f"SL ₹{s['stop_loss']:.2f} | Target ₹{s['target']:.2f} | R:R {s.get('risk_reward', 0):.2f}<br>"
+                        f"60-day backtest: {s.get('bt_trades', '-')} trades · win {s.get('bt_win_pct', '-')}% · "
+                        f"expectancy {s.get('bt_expectancy_r', '-')}R · PF {s.get('bt_pf', '-')}</div>",
                         unsafe_allow_html=True)
         with col_b:
             st.write(f"Qty: {trader.max_quantity(s['action'], s['entry'], s['stop_loss'])[0]}")
@@ -4972,6 +4795,263 @@ def render_manual_execution(trader, signals):
             if st.button("Execute", key=f"exec_{s['symbol']}_{s.get('strategy')}_{idx}"):
                 success, msg = trader.execute_signal(s)
                 (st.success if success else st.error)(msg)
+
+
+# ======================================================================================================
+# Backtest Gate tab
+# ======================================================================================================
+GATE_STRATEGIES = list(TRADING_STRATEGIES) + [k for k in HIGH_ACCURACY_STRATEGIES if k not in TRADING_STRATEGIES]
+UNIVERSES = {"Nifty 50": lambda: NIFTY_50, "Nifty 100": lambda: NIFTY_100, "Midcap 150": lambda: NIFTY_MIDCAP_150,
+             "F&O Stocks": lambda: FNO_STOCKS, "All Stocks": lambda: ALL_STOCKS}
+
+
+def _gate_rows(frame):
+    out = []
+    for r in frame.to_dict("records"):
+        pf = r.get("profit_factor")
+        out.append({
+            "Stock": str(r["symbol"]).replace(".NS", ""), "Strategy": r["strategy"],
+            "Gate": "PASS" if r["passed"] else "BLOCKED", "Trades": int(r["trades"]),
+            "Win %": round(r["win_rate"] * 100), "Expectancy (R)": round(r["expectancy_r"], 2),
+            "Profit factor": None if pf is None else round(min(pf, 99.0), 2),
+            "Max DD (R)": round(r["max_drawdown_r"], 1), "Recent third (R)": round(r["oos_expectancy_r"], 2),
+            "Reason": r["reason"], "Checked": r["checked"]})
+    return pd.DataFrame(out)
+
+
+def render_backtest_gate_tab(trader):
+    eng = trader.data_manager.backtest_engine
+    st.subheader("Pre-trade backtest gate")
+    st.caption(
+        f"Before a signal can become a paper trade, its strategy is replayed on that stock's last {bg.BT_LOOKBACK_DAYS} days of "
+        f"15-minute Kite candles using the live entry window, stop/target/trailing exits, estimated charges and "
+        f"{BT_SLIPPAGE_PCT:.2%} slippage per fill. If both stop and target fall in one candle, the stop counts first. "
+        f"No history, too few trades or a weak edge means no trade.")
+    c = st.columns(5)
+    c[0].metric("Min trades", bg.BT_MIN_TRADES)
+    c[1].metric("Min expectancy", f"{bg.BT_MIN_EXPECTANCY_R:+.2f} R")
+    c[2].metric("Min profit factor", f"{bg.BT_MIN_PROFIT_FACTOR:.2f}")
+    c[3].metric("Min win rate", f"{bg.BT_MIN_WIN_RATE:.0%}")
+    c[4].metric("Recent-third check", "must not lose")
+
+    # ---- run the backtest ahead of time, in short passes so the 30-second page refresh never interrupts it
+    ss = st.session_state
+    with st.expander("Run the backtest before trading hours", expanded=not len(eng.gate_log)):
+        k1, k2, k3 = st.columns([2, 1, 1])
+        uni = k1.selectbox("Universe", list(UNIVERSES), key="bt_universe")
+        cap = k2.number_input("Max stocks", 5, 500, 25, 5, key="bt_cap")
+        go_btn = k3.button("Run backtest", type="primary", key="bt_run_btn", width="stretch")
+        if go_btn:
+            ss["bt_queue"] = [s for s in UNIVERSES[uni]()][: int(cap)]
+            ss["bt_total"] = len(ss["bt_queue"])
+        queue = ss.get("bt_queue") or []
+        if queue:
+            t0, prog = time.time(), st.progress(0.0, text="Backtesting...")
+            while queue and time.time() - t0 < 20:
+                sym = queue.pop(0)
+                for strat in GATE_STRATEGIES:
+                    trader.data_manager.get_backtest_gate(sym, strat)
+                prog.progress(1 - len(queue) / max(ss.get("bt_total", 1), 1), text=f"{sym} done, {len(queue)} left")
+            ss["bt_queue"] = queue
+            if queue:
+                st.rerun()
+            st.success("Backtest finished.")
+
+    frame = eng.gate_table()
+    if not len(frame):
+        st.info("No results yet. Run the backtest above, or start a scan: every signal is checked automatically.")
+        return
+    table = _gate_rows(frame)
+    passed = int((table["Gate"] == "PASS").sum())
+    m = st.columns(3)
+    m[0].metric("Stock + strategy pairs tested", len(table))
+    m[1].metric("Passed", passed)
+    m[2].metric("Blocked", len(table) - passed)
+
+    pool = []
+    for strat, per in eng.pool_by.items():
+        n = sum(v[0] for v in per.values())
+        tot = sum(v[1] for v in per.values())
+        sub = table[table["Strategy"] == strat]
+        pool.append({"Strategy": strat, "Stocks tested": len(per), "Passed": int((sub["Gate"] == "PASS").sum()),
+                     "Simulated trades": n, "Expectancy (R)": round(tot / n, 2) if n else None})
+    if pool:
+        st.markdown("**By strategy (all tested stocks together)**")
+        st.dataframe(pd.DataFrame(pool).sort_values("Expectancy (R)", ascending=False, na_position="last"),
+                     hide_index=True, width="stretch")
+        st.caption(f"A strategy with {bg.POOL_MIN_TRADES}+ trades across stocks and zero or negative expectancy is blocked everywhere.")
+
+    st.markdown("**By stock and strategy**")
+    show = st.radio("Show", ["All", "PASS", "BLOCKED"], horizontal=True, key="bt_show")
+    view = table if show == "All" else table[table["Gate"] == show]
+    st.dataframe(view.sort_values(["Gate", "Expectancy (R)"], ascending=[False, False]), hide_index=True, width="stretch")
+    st.download_button("Download backtest results (CSV)", view.to_csv(index=False).encode("utf-8"),
+                       file_name=f"backtest_gate_{now_indian():%Y%m%d}.csv", mime="text/csv", key="bt_dl")
+    st.caption("Results describe the past 60 days only. A pass is permission to paper-trade, not a forecast.")
+
+
+# ======================================================================================================
+# Option chain tab (NIFTY / SENSEX, from Kite Connect)
+# ======================================================================================================
+_BUILD_TONE = {"Long Build-up": "#16a34a", "Short Covering": "#65a30d", "Short Build-up": "#dc2626",
+               "Long Unwinding": "#ea580c"}
+
+
+def _oc_state():
+    ss = st.session_state
+    return ss.setdefault("oc", {"contracts": {}, "prev_oi": {}, "snap": oc.SnapshotStore(), "window": {}, "last": {}})
+
+
+def render_option_chain_tab(kite_mgr):
+    st.subheader("Index option chain: NIFTY and SENSEX")
+    if not (kite_mgr.is_authenticated and kite_mgr.kite is not None):
+        st.info("Log in to Kite Connect in the sidebar. The option chain uses live Kite quotes and open interest.")
+        return
+    state = _oc_state()
+    c1, c2, c3, c4 = st.columns([1, 1, 1, 1])
+    index = c1.selectbox("Index", list(oc.INDEX_CONFIG), key="oc_index")
+    n_show = c3.slider("Strikes each side", 3, 12, 8, key="oc_n")
+    basis = c4.radio("Build-up basis", ["Intraday", "Vs previous day"], horizontal=True, key="oc_basis",
+                     help="Intraday compares with a snapshot taken 10+ minutes ago (builds up after the page has been open "
+                          "for 10 minutes). Previous day compares with yesterday's closing open interest.")
+    kite = kite_mgr.kite
+    cfg = oc.INDEX_CONFIG[index]
+    try:
+        if index not in state["contracts"]:
+            with st.spinner(f"Loading {index} contracts from Kite..."):
+                state["contracts"][index] = (now_indian().date(), oc.load_contracts(kite, index))
+        loaded_on, contracts = state["contracts"][index]
+        if loaded_on != now_indian().date():
+            state["contracts"].pop(index)
+            st.rerun()
+        expiries = oc.list_expiries(contracts, now_indian().date())
+        if not expiries:
+            st.warning(f"No live {index} option expiries found.")
+            return
+        expiry = c2.selectbox("Expiry", expiries, format_func=lambda d: d.strftime("%d %b %Y"), key="oc_expiry")
+
+        # ONE quote call per refresh: the index plus the whole window (Kite limit is about 1 quote call per second)
+        wide_n = max(n_show, 12)
+        win_key = (index, expiry, wide_n)
+        saved = state["window"].get(win_key)
+        spot_q = None
+        if saved:
+            syms = saved["df"]["tradingsymbol"].tolist()
+            quotes = oc.fetch_quotes(kite, cfg["exchange"], syms, [cfg["spot_key"]])
+            spot_q = oc.parse_spot(quotes, index)
+        if not saved or not spot_q or not spot_q["ltp"] or abs(spot_q["ltp"] - saved["center"]) > 3 * cfg["step"]:
+            time.sleep(1.1)       # respect the quote limit before the second call
+            spot_q = oc.fetch_spot(kite, index)
+            if not spot_q["ltp"]:
+                st.warning("Kite returned no index price.")
+                return
+            wdf, atm = oc.select_window(contracts, expiry, spot_q["ltp"], wide_n)
+            saved = {"df": wdf, "atm": atm, "center": atm}
+            state["window"][win_key] = saved
+            time.sleep(1.1)
+            quotes = oc.fetch_quotes(kite, cfg["exchange"], wdf["tradingsymbol"].tolist(), [cfg["spot_key"]])
+        spot, atm, wdf = spot_q["ltp"], saved["atm"], saved["df"]
+        all_strikes = sorted(contracts[contracts["expiry"] == expiry]["strike"].unique())
+        # previous-day OI only for the displayed strikes (about 3 historical calls per second, cached for the day)
+        near = wdf[(wdf["strike"] >= atm - n_show * cfg["step"]) & (wdf["strike"] <= atm + n_show * cfg["step"])]
+        toks = [int(t) for t in near["instrument_token"]]
+        missing = [t for t in toks if (now_indian().date(), t) not in state["prev_oi"]]
+        if missing:
+            with st.spinner(f"Loading previous-day open interest for {len(missing)} contracts (once per day)..."):
+                oc.fetch_prev_oi(kite, missing, state["prev_oi"], now_indian().date())
+        prev_oi = {t: state["prev_oi"].get((now_indian().date(), t)) for t in toks}
+        chain_all = oc.build_chain(wdf, quotes, cfg["exchange"], prev_oi, state["snap"], atm, all_strikes)
+    except Exception as e:
+        st.error(f"Could not load the option chain: {type(e).__name__}: {str(e)[:200]}")
+        return
+    if not len(chain_all):
+        st.warning("Kite returned no option quotes (market closed or contracts not yet listed).")
+        return
+
+    shown = chain_all[(chain_all["strike"] >= atm - n_show * cfg["step"]) & (chain_all["strike"] <= atm + n_show * cfg["step"])]
+    view = oc.analyze(chain_all, spot, spot_q["change_pct"], atm, cfg["step"])
+    have_int = view["intraday_score"] is not None
+    intraday = (basis == "Intraday") and have_int
+    bcol = "i_buildup" if intraday else "buildup"
+    if basis == "Intraday" and not have_int:
+        st.caption("Intraday build-up needs about 10 minutes of snapshots. Showing the previous-day basis until then.")
+    score_txt = "n/a" if view["score"] is None else f"{view['score']:+.2f}"
+    sup_txt = "n/a" if view["support"] is None else f"{view['support']:,.0f}"
+    res_txt = "n/a" if view["resistance"] is None else f"{view['resistance']:,.0f}"
+
+    # ---- headline
+    dcol = {"BULLISH": "#16a34a", "BEARISH": "#dc2626"}.get(view["direction"], "#8b98ab")
+    h = st.columns(6)
+    h[0].metric(index, f"{spot:,.2f}", None if spot_q["change_pct"] is None else f"{spot_q['change_pct']:+.2f}%")
+    h[1].metric("ATM strike", f"{atm:,.0f}")
+    h[2].metric("PCR (OI)", "n/a" if view["pcr"] is None else f"{view['pcr']:.2f}")
+    h[3].metric("Max pain", "n/a" if view["max_pain"] is None else f"{view['max_pain']:,.0f}")
+    h[4].metric("Support (max PE OI)", "n/a" if view["support"] is None else f"{view['support']:,.0f}")
+    h[5].metric("Resistance (max CE OI)", "n/a" if view["resistance"] is None else f"{view['resistance']:,.0f}")
+    st.markdown(f"<div style='padding:10px 14px;border-left:4px solid {dcol};background:#161c26;border-radius:6px;margin:6px 0 12px'>"
+                f"<b style='color:{dcol};font-size:18px'>{view['direction']}</b> &nbsp; strength: <b>{view['strength']}</b> "
+                f"&nbsp;|&nbsp; basis: {view['basis']} &nbsp;|&nbsp; OI score {score_txt}"
+                f" (ATM ±{oc.BIAS_STRIKES} strikes)</div>", unsafe_allow_html=True)
+
+    # ---- ideas
+    st.markdown("**Ideas from the build-up (analysis only, nothing is ordered)**")
+    if view["ideas"]:
+        ideas = pd.DataFrame(view["ideas"])
+        ideas["Premium"] = ideas["Premium"].astype(float).round(2)
+        ideas["Premium per lot"] = ideas["Premium per lot"].astype(float).round(0)
+        ideas["Strike"] = ideas["Strike"].astype(float).round(0)
+        st.dataframe(ideas, hide_index=True, width="stretch")
+    else:
+        st.info(f"No directional edge in the open-interest build-up right now. Range: {sup_txt} to {res_txt}.")
+    st.caption("BUY ideas risk the premium paid. SHORT ideas are option writing: they need margin and can lose far more than "
+               "the premium collected. The paper engine trades cash stocks only; index options are shown for analysis.")
+
+    # ---- build-up summary and chart
+    left, right = st.columns([1, 1])
+    with left:
+        st.markdown("**Build-up count (displayed strikes)**")
+        summ = (shown.assign(Build=shown[bcol]).groupby(["type", "Build"]).size().unstack(0).fillna(0).astype(int)
+                .reindex(["Long Build-up", "Short Build-up", "Short Covering", "Long Unwinding", "No clear build", "n/a"]).dropna(how="all").fillna(0).astype(int))
+        st.dataframe(summ.rename_axis(None).rename(columns={"CE": "Calls (CE)", "PE": "Puts (PE)"}), width="stretch")
+        st.caption("CE long build-up and PE short build-up lean bullish. CE short build-up and PE long build-up lean bearish.")
+    with right:
+        ce = shown[shown["type"] == "CE"].set_index("strike")["oi"].fillna(0)
+        pe = shown[shown["type"] == "PE"].set_index("strike")["oi"].fillna(0)
+        fig = go.Figure([go.Bar(x=pe.index, y=pe.values, name="PE OI", marker_color="#16a34a"),
+                         go.Bar(x=ce.index, y=ce.values, name="CE OI", marker_color="#dc2626")])
+        fig.add_vline(x=spot, line_color="#338ced", line_dash="dash")
+        fig.update_layout(barmode="group", height=260, margin=dict(l=40, r=10, t=10, b=30), paper_bgcolor="#10141b",
+                          plot_bgcolor="#10141b", font=dict(color="#93a0b4", size=11),
+                          legend=dict(orientation="h", y=1.12), yaxis=dict(gridcolor="#222a36"), xaxis=dict(type="category"))
+        st.plotly_chart(fig, theme=None, config={"displayModeBar": False}, key=f"oc_chart_{index}")
+
+    # ---- the chain
+    st.markdown("**Option chain**")
+    wide = oc.wide_view(shown)
+    pick = {"CE LTP": "CE ltp", "CE OI": "CE oi", "CE OI chg": "CE oi_chg",
+            "CE Build-up": f"CE {bcol}", "CE Zone": "CE moneyness", "Strike": "Strike",
+            "PE Zone": "PE moneyness", "PE Build-up": f"PE {bcol}", "PE OI chg": "PE oi_chg", "PE OI": "PE oi", "PE LTP": "PE ltp"}
+    if intraday:
+        wide["CE oi_chg"] = shown[shown["type"] == "CE"].set_index("strike")["i_oi_chg"].reindex(wide["Strike"]).values
+        wide["PE oi_chg"] = shown[shown["type"] == "PE"].set_index("strike")["i_oi_chg"].reindex(wide["Strike"]).values
+    table = pd.DataFrame({k: wide[v] for k, v in pick.items()})
+    for col in ("CE OI", "PE OI", "CE OI chg", "PE OI chg"):
+        table[col] = pd.to_numeric(table[col], errors="coerce").round(0)
+
+    def paint(row):
+        styles = [""] * len(row)
+        for i, name in enumerate(table.columns):
+            if "Build-up" in name and row[name] in _BUILD_TONE:
+                styles[i] = f"color:{_BUILD_TONE[row[name]]};font-weight:600"
+            if name == "Strike":
+                styles[i] = "font-weight:700;background:#1d2a3d" + (";color:#338ced" if row[name] == atm else "")
+        return styles
+    st.dataframe(table.style.apply(paint, axis=1).format(
+        {c: "{:,.0f}" for c in ("CE OI", "PE OI", "CE OI chg", "PE OI chg", "Strike")} | {"CE LTP": "{:.2f}", "PE LTP": "{:.2f}"},
+        na_rep="-"), hide_index=True, width="stretch", height=min(60 + 36 * len(table), 640))
+    st.caption(f"Expiry {expiry:%d %b %Y} · lot size {int(shown['lot'].iloc[0])} · "
+               f"Zone: ATM, ITM-n or OTM-n = n strikes from the money · OI chg is {'since the earlier snapshot' if intraday else 'vs previous close'} · "
+               f"updated {now_indian():%H:%M:%S} IST")
 
 
 def initialize_application():
@@ -5100,37 +5180,6 @@ if __name__ == "__main__":
             st.sidebar.warning("Kite temporarily paused after repeated errors - using Yahoo fallback.")
         st.sidebar.markdown("---")
 
-        # Sidebar with Strategy Performance
-        st.sidebar.header("🎯 Strategy Performance")
-        
-        # High Accuracy Strategies First
-        st.sidebar.subheader("🔥 High Accuracy")
-        for strategy, config in HIGH_ACCURACY_STRATEGIES.items():
-            if strategy in trader.strategy_performance:
-                perf = trader.strategy_performance[strategy]
-                if perf["signals"] > 0:
-                    win_rate = perf["wins"] / perf["trades"] if perf["trades"] > 0 else 0
-                    color = "#059669" if win_rate > 0.7 else "#dc2626" if win_rate < 0.5 else "#d97706"
-                    st.sidebar.write(f"**{config['name']}**")
-                    st.sidebar.write(f"📊 Signals: {perf['signals']} | Trades: {perf['trades']}")
-                    st.sidebar.write(f"🎯 Win Rate: <span style='color: {color};'>{win_rate:.1%}</span>", unsafe_allow_html=True)
-                    st.sidebar.write(f"💰 Net P&L: ₹{perf['pnl']:+.2f}")
-                    st.sidebar.markdown("---")
-        
-        # Standard Strategies
-        st.sidebar.subheader("📊 Standard Strategies")
-        for strategy, config in TRADING_STRATEGIES.items():
-            if strategy in trader.strategy_performance:
-                perf = trader.strategy_performance[strategy]
-                if perf["signals"] > 0:
-                    win_rate = perf["wins"] / perf["trades"] if perf["trades"] > 0 else 0
-                    color = "#059669" if win_rate > 0.6 else "#dc2626" if win_rate < 0.4 else "#d97706"
-                    st.sidebar.write(f"**{config['name']}**")
-                    st.sidebar.write(f"📊 Signals: {perf['signals']} | Trades: {perf['trades']}")
-                    st.sidebar.write(f"🎯 Win Rate: <span style='color: {color};'>{win_rate:.1%}</span>", unsafe_allow_html=True)
-                    st.sidebar.write(f"💰 Net P&L: ₹{perf['pnl']:+.2f}")
-                    st.sidebar.markdown("---")
-    
         st.sidebar.header("⚙️ Trading Configuration")
         trader.selected_market = st.sidebar.selectbox("Market Type", MARKET_OPTIONS, key="market_type_select")
         
@@ -5139,14 +5188,12 @@ if __name__ == "__main__":
                                         help="F&O Stocks = ~218 liquid NSE derivative stocks (large + mid caps). All Stocks = F&O + Nifty 100 + Midcap 150.")
         
         # NEW: High Accuracy Toggle for All Universes
-        enable_high_accuracy = st.sidebar.checkbox("Enable High Accuracy Strategies", value=True, 
-                                                  help="Enable high accuracy strategies for all stock universes", key="high_acc_toggle")
+        enable_high_accuracy = True
         
         trader.auto_execution = st.sidebar.checkbox("Auto Execution", value=True, key="auto_execution_toggle")
         
         # NEW: Enhanced Risk Management Settings
-        st.sidebar.subheader("🎯 Enhanced Risk Management")
-        enable_ml = st.sidebar.checkbox("Enable ML Enhancement", value=JOBLIB_AVAILABLE, disabled=not JOBLIB_AVAILABLE, key="ml_toggle")
+        st.sidebar.subheader("🎯 Risk")
         trader.risk_per_trade = float(st.sidebar.number_input(
             "Risk per trade (₹)", min_value=100.0, max_value=50000.0, step=100.0,
             value=min(max(float(RISK_PER_TRADE), 100.0), 50000.0), key="risk_per_trade_input",
@@ -5155,8 +5202,7 @@ if __name__ == "__main__":
             "Daily loss limit (₹)", min_value=500.0, max_value=500000.0, step=500.0,
             value=min(max(float(DAILY_LOSS_LIMIT), 500.0), 500000.0), key="daily_loss_input",
             help="Once today's net result (closed + open, after charges) reaches this loss, no new trades today."))
-        enable_signal_filtering = st.sidebar.checkbox("Enable Signal Filtering", value=True, 
-                                                     help="Filter only high-quality signals with volume confirmation", key="signal_filter_toggle")
+        enable_signal_filtering = True
         
         # UPDATED: Lower thresholds for better signal generation
         min_conf_percent = st.sidebar.slider("Minimum Confidence %", 60, 85, 70, 5,  # CHANGED: 70-95 → 60-85, default 75 → 70
@@ -5178,62 +5224,20 @@ if __name__ == "__main__":
         else:
             max_scan = None  # This will scan ALL stocks when full_scan is True
     
-        # Add debug toggle in sidebar
-        st.sidebar.subheader("🛠️ Debug Settings")
-        debug_mode = st.sidebar.checkbox("Enable Debug Mode", value=False, key="debug_toggle")
-        
-        if debug_mode:
-            st.sidebar.info("Debug Mode Enabled")
-            st.sidebar.write(f"**Trader State:**")
-            st.sidebar.write(f"- Daily trades: {trader.daily_trades}/{MAX_DAILY_TRADES}")
-            st.sidebar.write(f"- Auto trades: {trader.auto_trades_count}/{MAX_AUTO_TRADES}")
-            st.sidebar.write(f"- Stock trades: {trader.stock_trades}/{MAX_STOCK_TRADES}")
-            st.sidebar.write(f"- Auto execution: {trader.auto_execution}")
-            st.sidebar.write(f"- Can auto-trade: {trader.can_auto_trade()}")
-            st.sidebar.write(f"- Market open: {market_open()}")
-            st.sidebar.write(f"- Peak hours: {is_peak_market_hours()}")
-            st.sidebar.write(f"- Auto close time: {should_auto_close()}")
-            st.sidebar.write(f"- Open positions: {len(trader.positions)}")
-            st.sidebar.write(f"- Available cash: ₹{trader.cash:,.0f}")
-            
-            # Stock universe info
-            st.sidebar.write(f"**Stock Universe:**")
-            st.sidebar.write(f"- Selected universe: {universe}")
-            if universe == "All Stocks":
-                st.sidebar.write(f"- Total stocks: {len(ALL_STOCKS)}")
-            elif universe == "Nifty 50":
-                st.sidebar.write(f"- Total stocks: {len(NIFTY_50)}")
-            elif universe == "Nifty 100":
-                st.sidebar.write(f"- Total stocks: {len(NIFTY_100)}")
-            elif universe == "Midcap 150":
-                st.sidebar.write(f"- Total stocks: {len(NIFTY_MIDCAP_150)}")
-            elif universe == "F&O Stocks":
-                st.sidebar.write(f"- Total stocks: {len(FNO_STOCKS)}")
-            
-            # Auto-execution checks
-            st.sidebar.write(f"**Auto-execution Checks:**")
-            st.sidebar.write(f"- Auto trades < MAX: {trader.auto_trades_count} < {MAX_AUTO_TRADES} = {trader.auto_trades_count < MAX_AUTO_TRADES}")
-            st.sidebar.write(f"- Daily trades < MAX: {trader.daily_trades} < {MAX_DAILY_TRADES} = {trader.daily_trades < MAX_DAILY_TRADES}")
-            st.sidebar.write(f"- Market open: {market_open()}")
-            st.sidebar.write(f"- ALL CHECKS PASS: {trader.can_auto_trade()}")
-    
         trader.update_positions_pnl()     # exits first, so every panel shows the current state
         with strip_slot:
             render_status_strip(trader)
 
         # Enhanced Tabs with Kite Connect Live Charts
         tabs = st.tabs([
-            "📈 Dashboard", 
-            "🚦 Signals", 
-            "💰 Paper Trading", 
+            "📈 Dashboard",
+            "🚦 Signals",
+            "🧭 Option Chain",
+            "💰 Paper Trading",
             "📋 Trade History",
-            "📉 RSI Extreme", 
-            "🔍 Backtest", 
-            "⚡ Strategies",
-            "🎯 High Accuracy Scanner",
-            "📊 Kite Live Charts",  # NEW TAB: Kite Live Charts
-            "🩻 Footprint & Profile",  # NEW TAB: Market Footprint & Volume Profile
-            "🔍 Stock Analyze"  # NEW TAB: 16-Point Fundamental Checklist
+            "🔍 Backtest Gate",
+            "📉 RSI Extreme",
+            "📊 Kite Live Charts",
         ])
     
         # Tab 1: Dashboard
@@ -5496,7 +5500,7 @@ if __name__ == "__main__":
                 st.error(f"Error rendering 'Signals' tab: {_tab_e}")
                 st.code(traceback.format_exc())
         try:
-            with tabs[2]:
+            with tabs[3]:
                 st.subheader("💰 Paper Trading")
             
                 col1, col2, col3, col4 = st.columns(4)
@@ -5609,11 +5613,11 @@ if __name__ == "__main__":
     
             # Tab 4: Trade History
         except Exception as _tab_e:
-            with tabs[2]:
+            with tabs[3]:
                 st.error(f"Error rendering 'Paper Trading' tab: {_tab_e}")
                 st.code(traceback.format_exc())
         try:
-            with tabs[3]:
+            with tabs[4]:
                 st.subheader("📋 Trade History")
                 _db = trader.data_manager.database
 
@@ -5747,11 +5751,11 @@ if __name__ == "__main__":
 
             # Tab 5: RSI Extreme
         except Exception as _tab_e:
-            with tabs[3]:
+            with tabs[4]:
                 st.error(f"Error rendering 'Trade History' tab: {_tab_e}")
                 st.code(traceback.format_exc())
         try:
-            with tabs[4]:
+            with tabs[6]:
                 st.subheader("📉 RSI Extreme List")
                 st.info(f"Filled automatically while the Signals scanner runs: every stock whose 15-minute RSI is below "
                         f"{RSI_OVERSOLD_LEVEL} (oversold) or above {RSI_OVERBOUGHT_LEVEL} (overbought) is added with the time and price "
@@ -5809,157 +5813,11 @@ if __name__ == "__main__":
 
             # Tab 6: Backtest
         except Exception as _tab_e:
-            with tabs[4]:
+            with tabs[6]:
                 st.error(f"Error rendering 'RSI Extreme' tab: {_tab_e}")
                 st.code(traceback.format_exc())
         try:
-            with tabs[5]:
-                st.subheader("🔍 Strategy Backtesting")
-            
-                st.info("The 'historical win %' used by the scanner replays each strategy on recent closed candles with the same "
-                        "entry window and exits as paper trading, counting a win only after charges. Below: your paper results by strategy.")
-            
-                # Show strategy performance
-                strategy_perf = []
-                for strategy, config in {**TRADING_STRATEGIES, **HIGH_ACCURACY_STRATEGIES}.items():
-                    if strategy in trader.strategy_performance:
-                        perf = trader.strategy_performance[strategy]
-                        if perf["trades"] > 0:
-                            win_rate = perf["wins"] / perf["trades"]
-                            strategy_perf.append({
-                                "Strategy": config["name"],
-                                "Type": config["type"],
-                                "Trades": perf["trades"],
-                                "Wins": perf["wins"],
-                                "Win Rate": f"{win_rate:.1%}",
-                                "Net P&L": f"₹{perf['pnl']:+.2f}",
-                                "Avg P&L/Trade": f"₹{perf['pnl']/perf['trades']:.2f}" if perf["trades"] > 0 else "₹0.00"
-                            })
-            
-                if strategy_perf:
-                    st.dataframe(pd.DataFrame(strategy_perf), width='stretch')
-                else:
-                    st.info("No backtest data available yet")
-    
-            # Tab 7: Strategies
-        except Exception as _tab_e:
-            with tabs[5]:
-                st.error(f"Error rendering 'Backtest' tab: {_tab_e}")
-                st.code(traceback.format_exc())
-        try:
-            with tabs[6]:
-                st.subheader("⚡ Trading Strategies")
-            
-                st.write("### High Accuracy Strategies")
-                for strategy, config in HIGH_ACCURACY_STRATEGIES.items():
-                    with st.expander(f"🔥 {config['name']}"):
-                        st.write(f"**Type:** {config['type']}")
-                        st.write(f"**Weight:** {config['weight']}")
-                        st.write("**Description:** High probability setup with multiple confirmations")
-            
-                st.write("### Standard Strategies")
-                for strategy, config in TRADING_STRATEGIES.items():
-                    with st.expander(f"{config['name']}"):
-                        st.write(f"**Type:** {config['type']}")
-                        st.write(f"**Weight:** {config['weight']}")
-                        st.write("**Description:** Standard trading strategy")
-    
-            # Tab 8: High Accuracy Scanner
-        except Exception as _tab_e:
-            with tabs[6]:
-                st.error(f"Error rendering 'Strategies' tab: {_tab_e}")
-                st.code(traceback.format_exc())
-        try:
             with tabs[7]:
-                st.subheader("🎯 High Accuracy Scanner - All Stocks")
-                st.markdown(f"""
-                <div class="alert-success">
-                    <strong>🔥 High Accuracy Strategies Enabled:</strong> 
-                    Scanning <strong>{universe}</strong> with enhanced high-accuracy strategies including
-                    Multi-Confirmation, Volume Breakouts, RSI Divergence, and MACD Trend Momentum.
-                    These strategies focus on volume confirmation, multi-timeframe alignment, 
-                    and divergence patterns for higher probability trades.
-                </div>
-                """, unsafe_allow_html=True)
-            
-                col1, col2, col3 = st.columns(3)
-                with col1:
-                    high_acc_scan_btn = st.button("🚀 Scan High Accuracy", type="primary", width='stretch', key="high_acc_scan_btn")
-                with col2:
-                    min_high_acc_confidence = st.slider("Min Confidence", 65, 85, 70, 5, key="high_acc_conf_slider")  # CHANGED: 70-90 → 65-85
-                with col3:
-                    min_high_acc_score = st.slider("Min Score", 5, 8, 6, 1, key="high_acc_score_slider")  # CHANGED: 6-10 → 5-8
-            
-                if high_acc_scan_btn:
-                    with st.spinner(f"Scanning {universe} with high-accuracy strategies..."):
-                        st.session_state["high_acc_signals"] = trader.generate_quality_signals(
-                            universe, 
-                            max_scan=50 if universe == "All Stocks" else max_scan,
-                            min_confidence=min_high_acc_confidence/100.0,
-                            min_score=min_high_acc_score,
-                            use_high_accuracy=True
-                        )
-
-                high_acc_signals = st.session_state.get("high_acc_signals", [])
-                if True:
-                    if high_acc_signals:
-                        st.success(f"🎯 Found {len(high_acc_signals)} high-confidence signals!")
-                    
-                        # Display high accuracy signals with special styling
-                        for idx, signal in enumerate(high_acc_signals[:10]):  # Show first 10
-                            quality_score = signal.get('quality_score', 0)
-                            if quality_score >= 80:
-                                quality_class = "high-quality-signal"
-                            elif quality_score >= 60:
-                                quality_class = "medium-quality-signal"
-                            else:
-                                quality_class = "low-quality-signal"
-                        
-                            with st.container():
-                                st.markdown(f"""
-                                <div class="{quality_class}">
-                                    <div style="display: flex; justify-content: space-between; align-items: center;">
-                                        <div>
-                                            <strong>{signal['symbol'].replace('.NS', '')}</strong> | 
-                                            <span style="color: {'#ffffff' if signal['action'] == 'BUY' else '#ffffff'}">
-                                                {signal['action']}
-                                            </span> | 
-                                            ₹{signal['entry']:.2f}
-                                        </div>
-                                        <div>
-                                            <span style="background: #f59e0b; color: white; padding: 2px 8px; border-radius: 12px; font-size: 12px;">
-                                                {signal['strategy_name']}
-                                            </span>
-                                        </div>
-                                    </div>
-                                    <div style="font-size: 12px; margin-top: 5px;">
-                                        Target: ₹{signal['target']:.2f} | SL: ₹{signal['stop_loss']:.2f} | 
-                                        R:R: {signal['risk_reward']:.2f} | Quality: {quality_score}/100
-                                    </div>
-                                    <div style="font-size: 11px; margin-top: 3px;">
-                                        Volume: {signal.get('volume_ratio', 1):.1f}x | Confidence: {signal['confidence']:.1%}
-                                    </div>
-                                </div>
-                                """, unsafe_allow_html=True)
-                    # Quick execution buttons for high accuracy signals
-                    if high_acc_signals:
-                        st.subheader("Quick Execution")
-                        exec_cols = st.columns(3)
-                        for idx, signal in enumerate(high_acc_signals[:6]):
-                            with exec_cols[idx % 3]:
-                                if st.button(f"{signal['action']} {signal['symbol'].replace('.NS', '')}",
-                                             key=f"high_acc_exec_{signal['symbol']}_{signal.get('strategy')}_{idx}",
-                                             width='stretch'):
-                                    success, msg = trader.execute_signal(signal)
-                                    (st.success if success else st.error)(msg)
-
-        # Tab 9: Kite Live Charts (NEW TAB)
-        except Exception as _tab_e:
-            with tabs[7]:
-                st.error(f"Error rendering 'High Accuracy Scanner' tab: {_tab_e}")
-                st.code(traceback.format_exc())
-        try:
-            with tabs[8]:
                 st.subheader("📈 Kite Connect Live Charts")
             
                 _kite_ready = True
@@ -6064,178 +5922,22 @@ if __name__ == "__main__":
 
                 # Tab 10: Market Footprint & Volume Profile
         except Exception as _tab_e:
-            with tabs[8]:
+            with tabs[7]:
                 st.error(f"Error rendering 'Kite Live Charts' tab: {_tab_e}")
                 st.code(traceback.format_exc())
         try:
-            with tabs[9]:
-                st.subheader("🩻 Market Footprint & Volume Profile")
-                st.caption("Volume Profile shows where the most volume traded by price. "
-                           "Footprint is an OHLCV-based buy/sell pressure proxy (no tick-level bid/ask data is available from this data source).")
-
-                fp_col1, fp_col2, fp_col3 = st.columns(3)
-                with fp_col1:
-                    fp_symbol = st.selectbox("Symbol", NIFTY_50[:30], key="fp_symbol_select")
-                with fp_col2:
-                    fp_interval = st.selectbox("Interval", ["5m", "15m", "1m"], index=1, key="fp_interval_select")
-                with fp_col3:
-                    fp_bins = st.slider("Profile Bins", 10, 50, 24, key="fp_bins_slider")
-
-                try:
-                    fp_data = data_manager.get_stock_data(fp_symbol, fp_interval)
-
-                    if fp_data is not None and len(fp_data) > 0:
-                        if fp_data.attrs.get("is_demo"):
-                            st.warning(f"⚠️ Live data for {fp_symbol} is unavailable right now (Yahoo Finance may be "
-                                       "rate-limiting this server) — the chart below uses simulated placeholder data, "
-                                       "not real prices/volume.")
-                        profile = calculate_market_profile_vectorized(
-                            fp_data["High"], fp_data["Low"], fp_data["Close"], fp_data["Volume"], bins=fp_bins
-                        )
-                        current_price = float(fp_data["Close"].iloc[-1])
-
-                        m1, m2, m3, m4 = st.columns(4)
-                        m1.metric("Current Price", f"₹{current_price:,.2f}")
-                        m2.metric("POC (Point of Control)", f"₹{profile['poc']:,.2f}")
-                        m3.metric("Value Area High", f"₹{profile['value_area_high']:,.2f}")
-                        m4.metric("Value Area Low", f"₹{profile['value_area_low']:,.2f}")
-
-                        if profile['value_area_low'] <= current_price <= profile['value_area_high']:
-                            st.success("📍 Price is trading INSIDE the Value Area (balanced / fair value)")
-                        elif current_price > profile['value_area_high']:
-                            st.info("⬆️ Price is trading ABOVE the Value Area (potential premium / trend up)")
-                        else:
-                            st.info("⬇️ Price is trading BELOW the Value Area (potential discount / trend down)")
-
-                        # Volume Profile chart (horizontal bars) alongside price
-                        vp_fig = make_subplots(
-                            rows=1, cols=2, column_widths=[0.72, 0.28], shared_yaxes=True,
-                            horizontal_spacing=0.02,
-                            subplot_titles=("Price", "Volume Profile")
-                        )
-                        vp_fig.add_trace(go.Candlestick(
-                            x=fp_data.index, open=fp_data["Open"], high=fp_data["High"],
-                            low=fp_data["Low"], close=fp_data["Close"], name="Price"
-                        ), row=1, col=1)
-
-                        prices = [p["price"] for p in profile["profile"]]
-                        vols = [p["volume"] for p in profile["profile"]]
-                        poc_idx = int(np.argmax(vols)) if vols else 0
-                        bar_colors = ["#f59e0b" if i == poc_idx else "#3b82f6" for i in range(len(vols))]
-                        vp_fig.add_trace(go.Bar(
-                            x=vols, y=prices, orientation="h", name="Volume",
-                            marker=dict(color=bar_colors), showlegend=False
-                        ), row=1, col=2)
-
-                        for label, level, dash in [
-                            ("POC", profile["poc"], "solid"),
-                            ("VAH", profile["value_area_high"], "dash"),
-                            ("VAL", profile["value_area_low"], "dash"),
-                        ]:
-                            vp_fig.add_hline(y=level, line_dash=dash, line_color="#f59e0b" if label == "POC" else "#9ca3af",
-                                             annotation_text=label, row=1, col=1)
-
-                        vp_fig.update_layout(
-                            height=550, template="plotly_dark", showlegend=False,
-                            xaxis_rangeslider_visible=False,
-                            title=f"{fp_symbol} — Volume Profile ({fp_interval})"
-                        )
-                        st.plotly_chart(vp_fig, use_container_width=True)
-
-                        st.divider()
-
-                        # Simplified Footprint (buy/sell pressure proxy per candle)
-                        st.subheader("📟 Candle Footprint (Buy/Sell Pressure Proxy)")
-                        fp_n = st.slider("Number of recent candles", 10, 50, 20, key="fp_candle_count")
-                        recent = fp_data.tail(fp_n).copy()
-                        rng = (recent["High"] - recent["Low"]).replace(0, np.nan)
-                        buy_ratio = ((recent["Close"] - recent["Low"]) / rng).fillna(0.5).clip(0, 1)
-                        recent["Est_Buy_Vol"] = (recent["Volume"] * buy_ratio).round(0)
-                        recent["Est_Sell_Vol"] = (recent["Volume"] * (1 - buy_ratio)).round(0)
-                        recent["Delta"] = recent["Est_Buy_Vol"] - recent["Est_Sell_Vol"]
-
-                        delta_colors = ["#059669" if d >= 0 else "#dc2626" for d in recent["Delta"]]
-                        delta_fig = go.Figure(go.Bar(
-                            x=recent.index, y=recent["Delta"], marker=dict(color=delta_colors), name="Delta"
-                        ))
-                        delta_fig.update_layout(
-                            height=280, template="plotly_dark",
-                            title="Estimated Buy/Sell Delta per Candle (green = buy pressure, red = sell pressure)"
-                        )
-                        st.plotly_chart(delta_fig, use_container_width=True)
-
-                        footprint_display = recent[["Open", "High", "Low", "Close", "Volume", "Est_Buy_Vol", "Est_Sell_Vol", "Delta"]].copy()
-                        footprint_display.index.name = "Time"
-                        st.dataframe(
-                            footprint_display.style.format({
-                                "Open": "{:.2f}", "High": "{:.2f}", "Low": "{:.2f}", "Close": "{:.2f}",
-                                "Volume": "{:,.0f}", "Est_Buy_Vol": "{:,.0f}", "Est_Sell_Vol": "{:,.0f}", "Delta": "{:+,.0f}"
-                            }).background_gradient(subset=["Delta"], cmap="RdYlGn"),
-                            width='stretch'
-                        )
-
-                        cum_delta = float(recent["Delta"].sum())
-                        st.metric("Cumulative Delta (session window)", f"{cum_delta:+,.0f}",
-                                  delta="Net Buying" if cum_delta >= 0 else "Net Selling")
-
-                        st.caption("⚠️ This footprint is a volume-weighted proxy derived from OHLCV bars (close position within each bar's range), "
-                                   "not true bid/ask executed-order footprint data. For genuine tick-by-tick footprint charts, a Level 2 / "
-                                   "tick data feed (e.g. via a broker API) would be required.")
-                    else:
-                        st.error("Could not fetch data for footprint/profile analysis.")
-                except Exception as e:
-                    st.error(f"Error building footprint/profile: {str(e)}")
-
-            # Tab 11: Stock Analyze (16-Point Fundamental Checklist)
+            with tabs[5]:
+                render_backtest_gate_tab(trader)
         except Exception as _tab_e:
-            with tabs[9]:
-                st.error(f"Error rendering 'Footprint & Profile' tab: {_tab_e}")
+            with tabs[5]:
+                st.error(f"Error rendering 'Backtest Gate' tab: {_tab_e}")
                 st.code(traceback.format_exc())
         try:
-            with tabs[10]:
-                st.subheader("🔍 How To Analyze Stocks — 16-Point Checklist")
-                st.caption("Fundamental research framework. Metrics are pulled live where available; "
-                           "purely qualitative items are shown as guiding questions for your own judgment.")
-
-                sa_symbol = st.selectbox("Symbol", NIFTY_50, key="sa_symbol_select")
-
-                with st.spinner(f"Pulling fundamentals for {sa_symbol}..."):
-                    sa_result = get_fundamental_analysis(sa_symbol)
-
-                if not sa_result["ok"]:
-                    st.error(f"Could not fetch fundamental data: {sa_result.get('error', 'unknown error')}")
-                else:
-                    sections = sa_result["sections"]
-                    left_items = [f for f in STOCK_ANALYZE_FRAMEWORK if f["num"] % 2 == 1]
-                    right_items = [f for f in STOCK_ANALYZE_FRAMEWORK if f["num"] % 2 == 0]
-                    col_left, col_right = st.columns(2)
-
-                    def render_section(container, item):
-                        sec = sections.get(item["num"], {"metrics": []})
-                        with container.expander(f"{item['icon']} {item['num']}. {item['title']}", expanded=False):
-                            for label, value in sec["metrics"]:
-                                if label in ("Business Summary", "Note"):
-                                    st.write(f"**{label}:** {value}")
-                                else:
-                                    st.markdown(f"**{label}:** {value}")
-                            st.markdown("---")
-                            st.caption("Guiding questions:")
-                            for q in item["questions"]:
-                                st.markdown(f"- {q}")
-
-                    for item in left_items:
-                        render_section(col_left, item)
-                    for item in right_items:
-                        render_section(col_right, item)
-
-                    st.divider()
-                    st.caption("⚠️ Data sourced via Yahoo Finance; coverage for NSE-listed companies (especially SBC, buyback history, "
-                               "and management detail) is often incomplete. Use this as a starting checklist, not a substitute for reading "
-                               "the annual report / investor presentation.")
-
+            with tabs[2]:
+                render_option_chain_tab(kite_mgr)
         except Exception as _tab_e:
-            with tabs[10]:
-                st.error(f"Error rendering 'Stock Analyze' tab: {_tab_e}")
+            with tabs[2]:
+                st.error(f"Error rendering 'Option Chain' tab: {_tab_e}")
                 st.code(traceback.format_exc())
     except Exception as e:
         st.error(f"Application error: {str(e)}")
