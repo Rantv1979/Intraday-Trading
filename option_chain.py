@@ -322,3 +322,180 @@ def wide_view(chain):
     ce = chain[chain["type"] == "CE"].set_index("strike")[cols].add_prefix("CE ")
     pe = chain[chain["type"] == "PE"].set_index("strike")[cols].add_prefix("PE ")
     return ce.join(pe, how="outer").sort_index().reset_index().rename(columns={"strike": "Strike"})
+
+
+# ----------------------------------------------------------------------------------------------- trade calls
+# Timed BUY-option calls built from the build-up view. PAPER / analysis only: nothing here sends an order.
+import json
+import os
+
+CALL_START = dt.time(9, 30)      # new calls only inside this window (IST)
+CALL_END = dt.time(15, 0)        # open calls are closed at this time
+CALL_MIN_STRENGTH = ("Moderate", "Strong")
+CALL_CONFIRM_S = 120             # the same direction must hold this long before a call is issued (0 = immediately)
+CALL_COOLDOWN_S = 900            # gap between two calls on one index
+SL_PCT = 0.25                    # premium stop = entry x (1 - 25%)
+T1_R = 1.0                       # target 1 = entry + 1R (R = entry x SL_PCT); after T1 the stop moves to cost
+T2_R = 2.0                       # target 2 = entry + 2R
+MIN_INDEX_SL_PCT = 0.15          # index invalidation is kept at least this far (%) from spot
+STRIKE_PICK_ORDER = (0, 1, 2)    # ATM, then ITM-1, then ITM-2 when the nearer strike was already used today
+_OPEN = ("OPEN", "OPEN (T1 hit, SL at cost)")
+
+
+def in_call_window(now):
+    t = now.time().replace(tzinfo=None)
+    return now.weekday() < 5 and CALL_START <= t <= CALL_END
+
+
+def _index_invalidation(direction, spot, support, resistance):
+    """Spot level that cancels the idea: the opposite OI wall, but never closer than MIN_INDEX_SL_PCT."""
+    gap = spot * MIN_INDEX_SL_PCT / 100
+    if direction == "BEARISH":
+        lvl = resistance if resistance is not None and resistance > spot + gap else spot + gap
+    else:
+        lvl = support if support is not None and support < spot - gap else spot - gap
+    return float(lvl)
+
+
+class SignalBook:
+    """Trade calls with history. Rules: 9:30-15:00 only, one open call per index, a strike is never called twice
+    on the same day (same index + expiry), every call carries entry / stop / targets / exit rules.
+    History is kept in a JSON file so it survives page reloads."""
+
+    def __init__(self, path=None):
+        self.path = path
+        self.signals = []
+        self._pending = {}           # index -> (direction, first_seen_ts)
+        self._last_call_ts = {}      # index -> ts
+        if path and os.path.exists(path):
+            try:
+                with open(path, "r", encoding="utf-8") as f:
+                    self.signals = json.load(f)
+            except Exception:
+                self.signals = []
+
+    # ---- persistence
+    def _save(self):
+        if not self.path:
+            return
+        try:
+            with open(self.path, "w", encoding="utf-8") as f:
+                json.dump(self.signals[-1000:], f, indent=1, default=str)
+        except Exception:
+            pass
+
+    # ---- queries
+    def used_strikes(self, day, index, expiry):
+        return {s["strike"] for s in self.signals
+                if s["date"] == str(day) and s["index"] == index and s["expiry"] == str(expiry)}
+
+    def open_calls(self, index=None):
+        return [s for s in self.signals if s["status"] in _OPEN and (index is None or s["index"] == index)]
+
+    def history(self, day=None, index=None):
+        rows = [s for s in self.signals if (day is None or s["date"] == str(day)) and (index is None or s["index"] == index)]
+        return pd.DataFrame(rows[::-1])
+
+    def stats(self, day=None):
+        rows = [s for s in self.signals if (day is None or s["date"] == str(day)) and s["status"] not in _OPEN]
+        pnl = [s["pnl_per_lot"] for s in rows if s.get("pnl_per_lot") is not None]
+        wins = sum(1 for p in pnl if p > 0)
+        return {"closed": len(pnl), "wins": wins, "pnl_per_lot": float(sum(pnl)),
+                "open": len(self.open_calls())}
+
+    # ---- issuing a call
+    def maybe_issue(self, index, expiry, view, chain, spot, atm, step, now):
+        """Returns the new call dict, or None. Call after analyze(); `view` is its result."""
+        ts = now.timestamp()
+        direction = view["direction"]
+        ok_dir = direction in ("BULLISH", "BEARISH") and view["strength"] in CALL_MIN_STRENGTH
+        if not ok_dir:
+            self._pending.pop(index, None)
+            return None
+        seen = self._pending.get(index)
+        if not seen or seen[0] != direction:
+            self._pending[index] = (direction, ts)
+            seen = self._pending[index]
+        if not in_call_window(now) or self.open_calls(index):
+            return None
+        if ts - seen[1] < CALL_CONFIRM_S:
+            return None
+        if ts - self._last_call_ts.get(index, 0) < CALL_COOLDOWN_S:
+            return None
+        opt_type = "CE" if direction == "BULLISH" else "PE"
+        used = self.used_strikes(now.date(), index, expiry)
+        row = None
+        for k in STRIKE_PICK_ORDER:          # ATM, ITM-1, ITM-2 (ITM = lower strike for CE, higher for PE)
+            strike = atm - k * step if opt_type == "CE" else atm + k * step
+            if strike in used:
+                continue
+            r = chain[(chain["type"] == opt_type) & (chain["strike"] == strike)]
+            if not r.empty and r.iloc[0]["ltp"]:
+                row = r.iloc[0]
+                break
+        if row is None:
+            return None
+        entry = round(float(row["ltp"]), 2)
+        r_amt = entry * SL_PCT
+        sig = {
+            "id": f"{index}-{now:%Y%m%d-%H%M%S}", "date": str(now.date()), "time": f"{now:%H:%M:%S}",
+            "index": index, "expiry": str(expiry), "direction": direction, "type": opt_type,
+            "strike": float(row["strike"]), "symbol": row["symbol"], "zone": row["moneyness"], "lot": int(row["lot"] or 0),
+            "entry": entry, "sl": round(entry - r_amt, 2),
+            "t1": round(entry + T1_R * r_amt, 2), "t2": round(entry + T2_R * r_amt, 2),
+            "spot_entry": round(float(spot), 2),
+            "spot_invalid": round(_index_invalidation(direction, spot, view.get("support"), view.get("resistance")), 2),
+            "basis": view["basis"], "strength": view["strength"],
+            "score": None if view["score"] is None else round(float(view["score"]), 2),
+            "why": (f"{'Bullish' if direction == 'BULLISH' else 'Bearish'} build-up, {view['strength']}; "
+                    f"OI range {view.get('support') or 0:,.0f}-{view.get('resistance') or 0:,.0f}"),
+            "status": "OPEN", "t1_hit": False, "sl_now": round(entry - r_amt, 2),
+            "high": entry, "last_ltp": entry, "exit_price": None, "exit_time": None, "pnl_per_lot": None,
+        }
+        self.signals.append(sig)
+        self._last_call_ts[index] = ts
+        self._save()
+        return sig
+
+    # ---- tracking open calls
+    def _close(self, sig, status, price, now):
+        sig["status"] = status
+        sig["exit_price"] = None if price is None else round(float(price), 2)
+        sig["exit_time"] = f"{now:%H:%M:%S}"
+        if price is not None:
+            sig["pnl_per_lot"] = round((float(price) - sig["entry"]) * sig["lot"], 0)
+
+    def update(self, index, chain, spot, view, now):
+        """Check the open calls of `index` against the latest prices. Returns the calls that changed."""
+        changed = []
+        for sig in self.open_calls(index):
+            row = chain[chain["symbol"] == sig["symbol"]]
+            ltp = float(row.iloc[0]["ltp"]) if not row.empty and row.iloc[0]["ltp"] else None
+            if ltp is not None:
+                sig["last_ltp"] = ltp
+                sig["high"] = max(sig["high"], ltp)
+            bear = sig["direction"] == "BEARISH"
+            opposite = view["direction"] in ("BULLISH", "BEARISH") and view["direction"] != sig["direction"] \
+                and view["strength"] in CALL_MIN_STRENGTH
+            before = (sig["status"], sig["sl_now"])
+            if sig["date"] != str(now.date()):
+                self._close(sig, "EOD (not tracked)", sig["last_ltp"], now)
+            elif ltp is not None and ltp <= sig["sl_now"]:
+                self._close(sig, "TRAIL EXIT (cost)" if sig["t1_hit"] else "SL HIT", ltp, now)
+            elif ltp is not None and ltp >= sig["t2"]:
+                self._close(sig, "TARGET 2", ltp, now)
+            elif (spot >= sig["spot_invalid"]) if bear else (spot <= sig["spot_invalid"]):
+                self._close(sig, "INDEX SL", ltp or sig["last_ltp"], now)
+            elif opposite:
+                self._close(sig, "BUILD-UP REVERSAL", ltp or sig["last_ltp"], now)
+            elif now.time().replace(tzinfo=None) >= CALL_END:
+                self._close(sig, "TIME EXIT 3:00 PM", ltp or sig["last_ltp"], now)
+            elif ltp is not None and ltp >= sig["t1"] and not sig["t1_hit"]:
+                sig["t1_hit"] = True
+                sig["sl_now"] = sig["entry"]
+                sig["status"] = "OPEN (T1 hit, SL at cost)"
+            if (sig["status"], sig["sl_now"]) != before:
+                changed.append(sig)
+        if changed:
+            self._save()
+        return changed
