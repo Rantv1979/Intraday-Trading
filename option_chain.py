@@ -338,6 +338,9 @@ SL_PCT = 0.25                    # premium stop = entry x (1 - 25%)
 T1_R = 1.0                       # target 1 = entry + 1R (R = entry x SL_PCT); after T1 the stop moves to cost
 T2_R = 2.0                       # target 2 = entry + 2R
 MIN_INDEX_SL_PCT = 0.15          # index invalidation is kept at least this far (%) from spot
+EXPIRY_DAY_LAST_CALL = dt.time(13, 30)   # on the contract's expiry day no new BUY call after this time (theta decay)
+MAX_CALLS_PER_INDEX_DAY = 4      # daily cap per index
+PAUSE_AFTER_LOSSES = 2           # this many losing calls in a row on an index = no more new calls on it today
 STRIKE_PICK_ORDER = (0, 1, 2)    # ATM, then ITM-1, then ITM-2 when the nearer strike was already used today
 _OPEN = ("OPEN", "OPEN (T1 hit, SL at cost)")
 
@@ -383,6 +386,10 @@ class SignalBook:
                 json.dump(self.signals[-1000:], f, indent=1, default=str)
         except Exception:
             pass
+        try:   # CSV mirror, opens directly in Excel
+            pd.DataFrame(self.signals[-1000:]).to_csv(os.path.splitext(self.path)[0] + ".csv", index=False)
+        except Exception:
+            pass
 
     # ---- queries
     def used_strikes(self, day, index, expiry):
@@ -392,9 +399,35 @@ class SignalBook:
     def open_calls(self, index=None):
         return [s for s in self.signals if s["status"] in _OPEN and (index is None or s["index"] == index)]
 
-    def history(self, day=None, index=None):
-        rows = [s for s in self.signals if (day is None or s["date"] == str(day)) and (index is None or s["index"] == index)]
+    def history(self, day=None, index=None, opt_type=None):
+        rows = [s for s in self.signals if (day is None or s["date"] == str(day)) and (index is None or s["index"] == index)
+                and (opt_type is None or s["type"] == opt_type)]
         return pd.DataFrame(rows[::-1])
+
+    def breakdown(self, day=None):
+        """Calls, wins and net P&L per lot for each index and option type (closed calls only)."""
+        rows = [s for s in self.signals if (day is None or s["date"] == str(day)) and s["status"] not in _OPEN
+                and s.get("pnl_per_lot") is not None]
+        out = []
+        for index in INDEX_CONFIG:
+            for t in ("CE", "PE"):
+                sub = [s["pnl_per_lot"] for s in rows if s["index"] == index and s["type"] == t]
+                out.append({"Index": index, "Type": t, "Closed": len(sub), "Wins": sum(1 for x in sub if x > 0),
+                            "Net P&L per lot": float(sum(sub))})
+        return pd.DataFrame(out)
+
+    def _blocked(self, index, expiry, now):
+        """Risk controls. Returns a reason string when no new call is allowed on this index right now, else None."""
+        if expiry == now.date() and now.time().replace(tzinfo=None) > EXPIRY_DAY_LAST_CALL:
+            return f"expiry day: no new calls after {EXPIRY_DAY_LAST_CALL:%H:%M}"
+        today = [s for s in self.signals if s["date"] == str(now.date()) and s["index"] == index]
+        if len(today) >= MAX_CALLS_PER_INDEX_DAY:
+            return f"daily cap of {MAX_CALLS_PER_INDEX_DAY} calls reached"
+        closed = [s for s in today if s["status"] not in _OPEN]
+        last = closed[-PAUSE_AFTER_LOSSES:]
+        if len(last) == PAUSE_AFTER_LOSSES and all((s.get("pnl_per_lot") or 0) < 0 for s in last):
+            return f"paused after {PAUSE_AFTER_LOSSES} losing calls in a row"
+        return None
 
     def stats(self, day=None):
         rows = [s for s in self.signals if (day is None or s["date"] == str(day)) and s["status"] not in _OPEN]
@@ -417,6 +450,8 @@ class SignalBook:
             self._pending[index] = (direction, ts)
             seen = self._pending[index]
         if not in_call_window(now) or self.open_calls(index):
+            return None
+        if self._blocked(index, expiry, now):
             return None
         if ts - seen[1] < CALL_CONFIRM_S:
             return None
