@@ -5077,86 +5077,223 @@ def _render_call_book(book, state, now_ist):
                "at each refresh, so a fast spike between refreshes can be missed. Paper analysis, not advice.")
 
 
-def _render_hedge(state, kite, index, chain, spot, atm, step, view, expiry, contracts, expiries, now_ist):
-    """Hedge and calendar-spread analysis for the displayed index, built from the live chain. Nothing is ordered."""
-    with st.expander("Hedge and calendar spread (index options only, paper analysis)", expanded=True):
-        c1, c2 = st.columns([1, 1])
-        capital = c1.number_input("Capital for the hedge (₹): the most you accept to lose on it", min_value=10000,
-                                  max_value=10_000_000, value=200_000, step=10_000, key="hg_cap")
-        side = c2.radio("Exposure to protect (1 lot of the index per lot of hedge)",
-                        ["Long index exposure (protect downside)", "Short index exposure (protect upside)", "None (standalone view)"],
-                        key="hg_side")
-        exposure = {"L": "long", "S": "short"}.get(side[0])
-        lot = int(chain["lot"].iloc[0])
-        notional = spot * lot
-        st.caption(f"1 lot of {index} = {lot} x {spot:,.0f} = ₹{notional:,.0f} of index exposure. Your capital of ₹{capital:,.0f} is "
-                   f"{capital / notional:.2f} lots of exposure, so it works here as RISK capital for defined-risk hedges, not as the "
-                   f"amount being hedged. To hedge a portfolio of ₹X with {index}, lots = X / ₹{notional:,.0f}.")
-        rows, payoffs = hg.build_structures(chain, spot, atm, step, view.get("support"), view.get("resistance"),
-                                            view.get("direction"), exposure, capital)
-        if not rows:
-            st.info("Not enough option prices in the window to build hedge structures.")
-        else:
-            st.markdown(f"**Hedge structures on {index} (expiry {expiry:%d %b}, priced at LTP, one lot)**")
-            cols = ["Structure", "Legs", "Net premium / lot", "Max loss / lot (alone)", "Worst case with 1 lot exposure",
-                    "Lots in capital", "Capital at risk", "Note"]
-            table = pd.DataFrame(rows)[cols]
-            if exposure is None:
-                table = table.drop(columns=["Worst case with 1 lot exposure"])
-            st.dataframe(table, hide_index=True, width="stretch")
-            st.markdown("**P&L per lot at expiry if the index moves** " +
-                        ("(hedge plus 1 lot of your exposure)" if exposure else "(hedge alone)"))
-            st.dataframe(hg.scenario_table(payoffs, spot, exposure, lot), hide_index=True, width="stretch")
-            st.caption("Net premium: positive = you pay, negative = you receive. Sold options (collar, credit spreads) need margin, "
-                       "which is not calculated here. Sell prices are LTP; real fills are usually a little worse.")
+_PLAN_COLORS = {"Protection": "#1e3a5f", "Collar": "#4a2c6b", "Debit spread": "#5c4a12", "Credit spread": "#1f5136",
+                "Calendar": "#0f4f55"}
 
-        # ---- calendar spread
-        st.markdown("**Calendar spread (sell near expiry, buy next expiry, same strike)**")
-        later = [e for e in expiries if e > expiry]
-        if not later:
-            st.caption("No later expiry is listed for this index, so a calendar spread cannot be priced.")
-            return
-        k1, k2, k3 = st.columns(3)
-        cal_type = k1.radio("Option type", ["PE", "CE"], index=1 if exposure == "short" else 0, horizontal=True, key="hg_cal_type")
-        strikes = sorted(chain["strike"].unique())
-        near_k = [x for x in strikes if abs(x - atm) <= 5 * step]
-        strike = k2.selectbox("Strike", near_k, index=near_k.index(atm) if atm in near_k else 0,
-                              format_func=lambda x: f"{x:,.0f}", key="hg_cal_strike")
-        far = k3.selectbox("Far expiry", later, format_func=lambda d: d.strftime("%d %b %Y"), key="hg_cal_far")
-        near_row = chain[(chain["type"] == cal_type) & (chain["strike"] == strike)]
-        far_c = contracts[(contracts["expiry"] == far) & (contracts["strike"] == strike) & (contracts["instrument_type"] == cal_type)]
-        if near_row.empty or far_c.empty:
-            st.caption("This strike is not listed in both expiries.")
-            return
-        sym = far_c.iloc[0]["tradingsymbol"]
+
+def _plan_fmt(v):
+    return f"{v:,.0f}" if isinstance(v, (int, float)) and not pd.isna(v) else v
+
+
+def _style_plan(df):
+    """Colour the plan table: type chips, cost red (you pay) / green (you receive), margin hint, amber adjustment column."""
+    def kind_c(v):
+        return f"background-color:{_PLAN_COLORS.get(v, '#222')};color:#ffffff;font-weight:600"
+
+    def cost_c(v):
+        if not isinstance(v, (int, float)):
+            return ""
+        return "color:#f87171;font-weight:600" if v > 0 else "color:#4ade80;font-weight:600" if v < 0 else ""
+
+    def margin_c(v):
+        v = str(v)
+        return "color:#4ade80" if v.startswith("None") else "color:#fbbf24" if v.startswith(("Low", "Reduced")) else "color:#f87171"
+
+    def adj_c(v):
+        return "background-color:#3b2f0b;color:#fcd34d"
+
+    def smap(sty, fn, cols):
+        return (sty.map if hasattr(sty, "map") else sty.applymap)(fn, subset=cols)
+
+    sty = smap(df.style, kind_c, ["Type"])
+    sty = smap(sty, cost_c, ["Cost / lot (₹)"])
+    sty = smap(sty, margin_c, ["Margin"])
+    sty = smap(sty, adj_c, ["When to adjust"])
+    nums = ["Cost / lot (₹)", "Max loss / lot (₹)", "Lots in budget", "Capital at risk (₹)"]
+    return sty.format({c: _plan_fmt for c in nums}, na_rep="-")
+
+
+def _kite_margin(kite, exchange, legs, lots, lot):
+    """Exact margin for a basket from Kite's margin API: (without hedge benefit, with hedge benefit) in rupees."""
+    if not hasattr(kite, "basket_order_margins"):
+        raise RuntimeError("this kiteconnect version has no margin API: update it with  pip install -U kiteconnect")
+    orders = [{"exchange": exchange, "tradingsymbol": l["symbol"], "transaction_type": l["action"], "variety": "regular",
+               "product": "NRML", "order_type": "LIMIT", "quantity": int(lots * lot), "price": round(float(l["premium"]), 2)}
+              for l in legs]
+    res = kite.basket_order_margins(orders, consider_positions=False)
+    ini = (res.get("initial") or {}).get("total")
+    fin = (res.get("final") or {}).get("total")
+    if ini is None:
+        ini = sum((o.get("total") or 0) for o in res.get("orders", []))
+    return ini, fin
+
+
+def _render_hedge_plan(state, kite, index, chain, spot, atm, step, view, expiry, contracts, expiries, now_ist,
+                       exposure, budget, default_lots):
+    """ONE colour-coded table: every hedge structure and calendar spread with strikes, cost, lots in the budget, margin
+    and when to adjust. Plus an exact-margin check from Kite and the P&L if the index moves. Nothing is ordered."""
+    lot = int(chain["lot"].iloc[0])
+    exch = oc.INDEX_CONFIG[index]["exchange"]
+    st.markdown("### Hedging and calendar spread plan")
+    rows, payoffs = hg.build_structures(chain, spot, atm, step, view.get("support"), view.get("resistance"),
+                                        view.get("direction"), exposure, budget)
+    recs, orders_map, cal_scen = [], {}, {}
+    for r in rows:
+        kind = hg.kind_of(r["Structure"])
+        ml = r["Max loss / lot (alone)"]
+        recs.append({"Strategy": r["Structure"], "Type": kind, "Strikes": r["Legs"], "Expiry": f"{expiry:%d %b}",
+                     "Cost / lot (₹)": r["Net premium / lot"],
+                     "Max loss / lot (₹)": "Limited only with exposure" if ml == "unlimited" else ml,
+                     "Lots in budget": r["Lots in capital"], "Capital at risk (₹)": r["Capital at risk"],
+                     "Margin": hg.MARGIN_HINT[kind], "When to adjust": hg.adjustment(r["Structure"], r["_legs"], spot)})
+        orders_map[r["Structure"]] = r["_legs"]
+
+    # calendar spreads at ATM and at the OI walls: one Kite quote call for all far legs
+    later = [e for e in expiries if e > expiry]
+    if later:
+        far = st.selectbox("Calendar spread far expiry", later, format_func=lambda d: d.strftime("%d %b %Y"), key="hg_cal_far")
+        dn, up = hg.wall_strikes(chain, spot, atm, step, view.get("support"), view.get("resistance"))
+        specs, seen = [], set()
+        for ty, k, tag in (("PE", atm, "ATM"), ("CE", atm, "ATM"), ("PE", dn, "support"), ("CE", up, "resistance")):
+            near_row = chain[(chain["type"] == ty) & (chain["strike"] == k)]
+            far_c = contracts[(contracts["expiry"] == far) & (contracts["strike"] == k) & (contracts["instrument_type"] == ty)]
+            if near_row.empty or far_c.empty or (ty, k) in seen:
+                continue
+            seen.add((ty, k))
+            specs.append((ty, float(k), tag, near_row.iloc[0], far_c.iloc[0]["tradingsymbol"]))
+        syms = tuple(sorted(x[4] for x in specs))
         cache = state.setdefault("cal_cache", {})
-        hit = cache.get(sym)
+        hit = cache.get(syms)
+        far_prices = {}
         try:
-            if not hit or time.time() - hit[0] > 30:
-                _oc_quote_gap(state)
-                q = kite.quote([f"{oc.INDEX_CONFIG[index]['exchange']}:{sym}"])
-                cache[sym] = hit = (time.time(), (next(iter(q.values())) or {}).get("last_price"))
+            if specs:
+                if not hit or time.time() - hit[0] > 30:
+                    _oc_quote_gap(state)
+                    q = kite.quote([f"{exch}:{x}" for x in syms])
+                    cache[syms] = hit = (time.time(), {x: (q.get(f"{exch}:{x}") or {}).get("last_price") for x in syms})
+                far_prices = hit[1]
         except Exception as e:
-            st.warning(f"Could not price the far leg: {type(e).__name__}: {str(e)[:150]}")
-            return
-        near_p, far_p = float(near_row.iloc[0]["ltp"] or 0), hit[1]
-        cal = hg.calendar_spread(cal_type, float(strike), near_p, far_p, spot, hg.years_to(expiry, now_ist),
-                                 hg.years_to(far, now_ist), lot, capital)
-        if not cal:
-            st.info("The two prices cannot be valued (missing LTP, or the far leg is cheaper than the near leg).")
-            return
-        m = st.columns(5)
-        m[0].metric("Net debit / lot", f"₹{cal['debit_per_lot']:,.0f}", f"{cal['debit']:.2f} per unit", delta_color="off")
-        m[1].metric("Max loss / lot", f"₹{cal['max_loss_per_lot']:,.0f}")
-        m[2].metric("Lots in capital", cal["lots"])
-        m[3].metric("IV near", "n/a" if cal["iv_near"] is None else f"{cal['iv_near']}%")
-        m[4].metric("IV far", f"{cal['iv_far']}%")
-        st.markdown(f"**Estimated P&L per lot at the near expiry ({expiry:%d %b}) if the index moves**")
-        st.dataframe(pd.DataFrame([cal["scenarios"]]), hide_index=True, width="stretch")
-        st.caption("A calendar spread is a time-decay / range trade: it earns most when the index finishes near the strike at the "
-                   "near expiry and loses up to the debit if it moves far in either direction. It is NOT crash protection. "
-                   "The table is a Black-Scholes estimate (far leg revalued with its own implied volatility held constant), "
-                   "not exchange data. Paper analysis, not advice.")
+            st.warning(f"Could not price the calendar spreads: {type(e).__name__}: {str(e)[:150]}")
+        for ty, k, tag, near_row, far_sym in specs:
+            near_p, far_p = float(near_row["ltp"] or 0), far_prices.get(far_sym)
+            cal = hg.calendar_spread(ty, k, near_p, far_p, spot, hg.years_to(expiry, now_ist), hg.years_to(far, now_ist), lot, budget)
+            if not cal:
+                continue
+            name = f"Calendar {ty} ({tag})"
+            recs.append({"Strategy": name, "Type": "Calendar",
+                         "Strikes": f"SELL {k:,.0f} {ty} {expiry:%d %b} + BUY {k:,.0f} {ty} {far:%d %b}",
+                         "Expiry": f"{expiry:%d %b} / {far:%d %b}", "Cost / lot (₹)": cal["debit_per_lot"],
+                         "Max loss / lot (₹)": cal["max_loss_per_lot"], "Lots in budget": cal["lots"],
+                         "Capital at risk (₹)": cal["lots"] * cal["max_loss_per_lot"], "Margin": hg.MARGIN_HINT["Calendar"],
+                         "When to adjust": hg.adjustment("Calendar", [{"strike": k}], spot, k)})
+            orders_map[name] = [{"action": "SELL", "symbol": near_row["symbol"], "premium": near_p},
+                                {"action": "BUY", "symbol": far_sym, "premium": far_p}]
+            cal_scen[name] = cal["scenarios"]
+    else:
+        st.caption("No later expiry is listed for this index, so calendar spreads are not shown.")
+
+    if not recs:
+        st.info("Not enough option prices in the window to build the plan.")
+        return
+    df = pd.DataFrame(recs)
+    st.dataframe(_style_plan(df), hide_index=True, width="stretch", height=min(60 + 38 * len(df), 560))
+    st.caption("Colours: blue = protection, purple = collar, amber = debit spread, green = credit spread, teal = calendar. "
+               "Cost: red = you pay, green = you receive. Lots in budget = how many lots fit inside your hedge budget by the "
+               "worst-case loss. The amber column says when to adjust, with index levels. Rules of thumb, paper analysis, not advice.")
+
+    with st.expander("P&L at expiry if the index moves (per lot)", expanded=False):
+        sc = hg.scenario_table(payoffs, spot, exposure, lot)
+        extra = pd.DataFrame([{"Structure": n, **v} for n, v in cal_scen.items()])
+        st.dataframe(pd.concat([sc, extra], ignore_index=True) if len(extra) else sc, hide_index=True, width="stretch")
+        st.caption("Hedge rows include 1 lot of your exposure. Calendar rows are a Black-Scholes estimate at the near expiry "
+                   "(a calendar spread is a range / time-decay trade, not crash protection).")
+
+    # exact margin from Kite
+    st.markdown("**Exact margin from Kite (hedging lowers it)**")
+    m1, m2, m3 = st.columns([2, 1, 1])
+    pick = m1.selectbox("Strategy", list(orders_map), key="hg_mg_pick")
+    lots_m = m2.number_input("Lots", min_value=1, max_value=500, value=max(1, int(default_lots or 1)), key="hg_mg_lots")
+    if m3.button("Get margin from Kite", key="hg_mg_btn"):
+        try:
+            ini, fin = _kite_margin(kite, exch, orders_map[pick], lots_m, lot)
+            state["hg_margin"] = {"name": pick, "lots": lots_m, "ini": ini, "fin": fin, "time": now_ist}
+        except Exception as e:
+            state["hg_margin"] = {"error": f"{type(e).__name__}: {str(e)[:200]}"}
+    mg = state.get("hg_margin")
+    if mg and "error" in mg:
+        st.warning(f"Could not get the margin from Kite: {mg['error']}")
+    elif mg:
+        fin_txt = "n/a" if mg["fin"] is None else f"₹{mg['fin']:,.0f}"
+        st.success(f"{mg['name']} x {mg['lots']} lot(s): margin with the hedge benefit {fin_txt}; "
+                   f"each leg on its own would need ₹{mg['ini']:,.0f} (as of {mg['time']:%H:%M:%S}).")
+    st.caption("Plain rule: buying an option needs no margin (only the premium). A sold option needs margin, but when it is "
+               "covered by a bought option (spreads, calendar) the exchange asks for far less than for a naked short. "
+               "The button asks Kite for the exact figure.")
+
+
+def _render_hedge(state, kite, index, chain, spot, atm, step, view, expiry, contracts, expiries, now_ist):
+    """Simple hedge card: your exposure and your budget in, ONE recommendation out. Nothing is ordered."""
+    st.markdown("### Hedge your index exposure")
+    lot = int(chain["lot"].iloc[0])
+    notional = spot * lot
+    c1, c2, c3 = st.columns(3)
+    side = c1.radio("Your exposure", ["Long (I lose if the market falls)", "Short (I lose if the market rises)"], key="hg_side")
+    exposure = "long" if side.startswith("Long") else "short"
+    amount = c2.number_input("Exposure to protect (₹)", min_value=10_000, max_value=100_000_000,
+                             value=int(round(notional, -4)), step=50_000, key="hg_amt")
+    budget = c3.number_input("Hedge budget (₹): the most you will spend", min_value=1_000, max_value=10_000_000,
+                             value=500_000, step=50_000, key="hg_cap5")
+    rows, payoffs = hg.build_structures(chain, spot, atm, step, view.get("support"), view.get("resistance"),
+                                        view.get("direction"), exposure, budget)
+    rec = hg.recommend(rows, payoffs, spot, lot, exposure, amount, budget)
+    days_left = (expiry - now_ist.date()).days
+    st.caption(f"1 lot of {index} = {lot} x {spot:,.0f} = ₹{notional:,.0f}. Your exposure is {rec['lots_needed']:.2f} lots.")
+
+    if rec["status"] == "too_small":
+        cost = rec.get("one_lot_cost")
+        st.warning(f"Your exposure of ₹{amount:,.0f} is smaller than one {index} lot (₹{notional:,.0f}). The smallest hedge, 1 lot, "
+                   f"would cover {rec['coverage']:.1f} times your exposure"
+                   + (f" and cost about ₹{cost:,.0f}" if cost else "")
+                   + ". That is not a hedge any more: if the market moves your way you would lose the premium, and if it moves "
+                     "against you the hedge would earn far more than you lose. Index options only hedge exposures of roughly one lot "
+                     "or more. Raise the exposure amount if you really hold that much, or hedge the position another way "
+                     "(smaller size, a stop-loss).")
+    elif rec["status"] == "over_budget":
+        st.warning(f"Even the cheapest hedge costs about ₹{rec['cheapest_cost']:,.0f}, above your budget of ₹{budget:,.0f}. Raise the budget.")
+    elif rec["status"] != "ok":
+        st.info("Not enough option prices in the window to recommend a hedge right now.")
+    else:
+        lots = rec["hedge_lots"]
+        why = {"protective": "Works like insurance: if the market moves against you, this option gains and cancels most of your loss. "
+                             "The cost is the most you can lose on the hedge.",
+               "collar": "Almost free: the option you sell pays for the one you buy. The price of that is that your gains stop beyond "
+                         "the strike you sold.",
+               "spread": "Cheaper insurance, but it stops protecting beyond the second strike."}[rec["kind"]]
+        cheaper = ""
+        if rec["alt"]:
+            a = rec["alt"]
+            cheaper = (f"<br><span style='color:#93a0b4'>Cheaper option: {a['name']} ({a['legs']}), cost ₹{a['cost']:,.0f}, "
+                       f"worst case ₹{a['worst']:,.0f} for {lots} lot(s).</span>")
+        st.markdown(
+            f"<div style='padding:14px 18px;border-left:4px solid #338ced;background:#161c26;border-radius:6px;margin:6px 0'>"
+            f"<div style='color:#93a0b4;font-size:13px'>RECOMMENDATION (expiry {expiry:%d %b})</div>"
+            f"<div style='font-size:20px;font-weight:700;margin:2px 0 8px'>{rec['name']} x {lots} lot(s)</div>"
+            f"<b>Trade:</b> {rec['legs']}, {lots} lot(s) = {lots * lot} units<br>"
+            f"<b>Cost:</b> ₹{rec['cost']:,.0f} ({rec['cost_pct']:.2f}% of your exposure)"
+            f"{' (you receive money)' if rec['cost'] < 0 else ''}<br>"
+            f"<b>Worst case with the hedge:</b> about ₹{rec['worst_hedged']:,.0f} loss, even if {index} moves 10% against you "
+            f"(without the hedge: ₹{rec['worst_unhedged']:,.0f})<br>"
+            f"<span style='color:#93a0b4'>{why}</span>{cheaper}</div>", unsafe_allow_html=True)
+        st.markdown("**Your P&L at expiry if the index moves**")
+        st.dataframe(rec["scenarios"].rename_axis("Index move"), width="stretch")
+        if days_left <= 1:
+            st.warning(f"This expiry is {'today' if days_left <= 0 else 'tomorrow'}: the hedge ends very soon. For longer "
+                       "protection choose a later expiry in the Expiry box above.")
+        st.caption("Recommendation rule: size = exposure / lot value; among hedges that fit the budget, the one with the smallest "
+                   "worst case (index +/-10%). Sold options (collar) need margin, not calculated here. Prices are LTP; real fills are "
+                   "a little worse. Paper analysis, not advice.")
+    _render_hedge_plan(state, kite, index, chain, spot, atm, step, view, expiry, contracts, expiries, now_ist,
+                       exposure, budget, rec.get("hedge_lots") if rec.get("status") == "ok" else 1)
 
 
 def render_option_chain_tab(kite_mgr):
