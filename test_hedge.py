@@ -76,3 +76,42 @@ assert sc["0%"] > 0 and sc["0%"] > sc["-3%"] and sc["0%"] > sc["+3%"]           
 assert sc["-3%"] >= -cal["max_loss_per_lot"] - 1 and sc["+3%"] >= -cal["max_loss_per_lot"] - 1   # loss capped near the debit
 assert hg.calendar_spread("PE", 25500, near, far, spot, t_f, t_n, lot, cap) is None
 print("HEDGE TESTS OK")
+
+# --- recommend()
+rws, pay = hg.build_structures(ch, spot, atm, step, support, resistance, "BEARISH", "long", cap)
+notional = spot * lot
+r1 = hg.recommend(rws, pay, spot, lot, "long", notional, 200000)
+assert r1["status"] == "ok" and r1["hedge_lots"] == 1 and r1["name"] == "Protective PE (ATM)", r1.get("name")
+assert r1["cost"] == round(pe_atm * lot, 0) and abs(r1["worst_hedged"] - r1["cost"]) <= 1
+assert r1["worst_unhedged"] == round(notional * 0.10, 0) and r1["alt"] is not None and r1["alt"]["cost"] <= r1["cost"]
+sc = r1["scenarios"]; assert list(sc.index) == ["Without hedge", "With hedge"] and sc.loc["With hedge", "-3%"] > sc.loc["Without hedge", "-3%"]
+assert sc.loc["Without hedge", "0%"] == 0 and sc.loc["With hedge", "0%"] == -r1["cost"]
+# smaller budget forces a cheaper hedge (collar has the smallest worst case among the cheap ones)
+r2 = hg.recommend(rws, pay, spot, lot, "long", notional, 5000)
+assert r2["status"] == "ok" and r2["name"].startswith("Collar") and r2["cost"] <= 5000, r2.get("name")
+# 2 lakh exposure is a fraction of a lot: say so, do not build a trade
+r3 = hg.recommend(rws, pay, spot, lot, "long", 200000, 200000)
+assert r3["status"] == "too_small" and r3["coverage"] > 8 and r3["one_lot_cost"] > 0
+# 3 lots of exposure -> 3 lots of hedge, cost x3
+r4 = hg.recommend(rws, pay, spot, lot, "long", 3 * notional, 200000)
+assert r4["hedge_lots"] == 3 and r4["cost"] == 3 * round(pe_atm * lot, 0) or abs(r4["cost"] - 3 * pe_atm * lot) <= 2
+# nothing affordable
+r5 = hg.recommend([x for x in rws if x["Structure"].startswith("Protective")], pay, spot, lot, "long", notional, 100)
+assert r5["status"] == "over_budget" and r5["cheapest_cost"] > 100
+# short exposure uses calls
+rs, ps = hg.build_structures(ch, spot, atm, step, support, resistance, "BULLISH", "short", cap)
+r6 = hg.recommend(rs, ps, spot, lot, "short", notional, 200000); assert r6["status"] == "ok" and "CE" in r6["legs"] and r6["scenarios"].loc["With hedge", "+3%"] > r6["scenarios"].loc["Without hedge", "+3%"]
+assert hg.recommend(rws, pay, spot, lot, None, notional, 1000)["status"] == "no_exposure"
+print("RECOMMEND TESTS OK")
+
+# --- adjustment / kinds / wall strikes
+dn, up = hg.wall_strikes(ch, spot, atm, step, support, resistance); assert (dn, up) == (25200.0, 25900.0)
+rws, pay = hg.build_structures(ch, spot, atm, step, support, resistance, "NEUTRAL / RANGE", "long", cap)
+for r in rws:
+    k = hg.kind_of(r["Structure"]); assert k in hg.MARGIN_HINT, r["Structure"]
+    txt = hg.adjustment(r["Structure"], r["_legs"], spot); assert "Index" in txt and "expiry" in txt.lower() and len(txt) > 40, txt
+byn = {r["Structure"]: r for r in rws}
+assert "26,000" not in hg.adjustment("Protective PE (ATM)", byn["Protective PE (ATM)"]["_legs"], spot)
+assert "25,892" in hg.adjustment("Protective PE (ATM)", byn["Protective PE (ATM)"]["_legs"], spot) or "25,882" in hg.adjustment("Protective PE (ATM)", byn["Protective PE (ATM)"]["_legs"], spot)   # 25500*1.015 = 25,882.5
+assert hg.kind_of("Calendar PE 25500") == "Calendar" and "25,245" in hg.adjustment("Calendar PE", [{"strike": 25500.0}], spot, 25500.0)
+print("ADJUST TESTS OK")
