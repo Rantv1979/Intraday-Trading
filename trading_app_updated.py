@@ -42,7 +42,8 @@ import traceback
 from datetime import timedelta
 import threading
 import backtest_gate as bg      # pre-trade backtest gate (pure maths, unit tested)
-import option_chain as oc      # NIFTY / SENSEX option-chain analytics from Kite
+import option_chain as oc      # NIFTY / SENSEX / BANKNIFTY option-chain analytics from Kite
+import hedge as hg             # index-option hedge structures and calendar spread
 
 # ------------------------------------------------------------------
 # Robust Yahoo Finance access layer.
@@ -4975,7 +4976,8 @@ def _oc_run_calls(kite_mgr, state, book, now_ist):
         return
     if now_ist.weekday() >= 5 or not market_open():
         return
-    for index, cfg in oc.INDEX_CONFIG.items():
+    for index in oc.CALL_INDICES:
+        cfg = oc.INDEX_CONFIG[index]
         try:
             res = _oc_scan_index(kite_mgr.kite, index, state, now_ist)
             errs.pop(index, None)
@@ -4996,7 +4998,7 @@ def _render_call_book(book, state, now_ist):
 
     # scanner status: what each index looks like right now and whether a call is allowed
     rows = []
-    for index in oc.INDEX_CONFIG:
+    for index in oc.CALL_INDICES:
         r = state.get("scan", {}).get(index)
         err = state.get("scan_err", {}).get(index)
         if err:
@@ -5044,7 +5046,7 @@ def _render_call_book(book, state, now_ist):
     # ---- history
     st.markdown("**Option trade history**")
     f1, f2, f3 = st.columns(3)
-    idx_f = f1.selectbox("Index", ["All", *oc.INDEX_CONFIG], key="oc_hist_index")
+    idx_f = f1.selectbox("Index", ["All", *oc.CALL_INDICES], key="oc_hist_index")
     type_f = f2.selectbox("Type", ["All", "CE", "PE"], key="oc_hist_type")
     all_days = f3.checkbox("All days", value=False, key="oc_hist_all")
     day = None if all_days else now_ist.date()
@@ -5075,8 +5077,90 @@ def _render_call_book(book, state, now_ist):
                "at each refresh, so a fast spike between refreshes can be missed. Paper analysis, not advice.")
 
 
+def _render_hedge(state, kite, index, chain, spot, atm, step, view, expiry, contracts, expiries, now_ist):
+    """Hedge and calendar-spread analysis for the displayed index, built from the live chain. Nothing is ordered."""
+    with st.expander("Hedge and calendar spread (index options only, paper analysis)", expanded=True):
+        c1, c2 = st.columns([1, 1])
+        capital = c1.number_input("Capital for the hedge (₹): the most you accept to lose on it", min_value=10000,
+                                  max_value=10_000_000, value=200_000, step=10_000, key="hg_cap")
+        side = c2.radio("Exposure to protect (1 lot of the index per lot of hedge)",
+                        ["Long index exposure (protect downside)", "Short index exposure (protect upside)", "None (standalone view)"],
+                        key="hg_side")
+        exposure = {"L": "long", "S": "short"}.get(side[0])
+        lot = int(chain["lot"].iloc[0])
+        notional = spot * lot
+        st.caption(f"1 lot of {index} = {lot} x {spot:,.0f} = ₹{notional:,.0f} of index exposure. Your capital of ₹{capital:,.0f} is "
+                   f"{capital / notional:.2f} lots of exposure, so it works here as RISK capital for defined-risk hedges, not as the "
+                   f"amount being hedged. To hedge a portfolio of ₹X with {index}, lots = X / ₹{notional:,.0f}.")
+        rows, payoffs = hg.build_structures(chain, spot, atm, step, view.get("support"), view.get("resistance"),
+                                            view.get("direction"), exposure, capital)
+        if not rows:
+            st.info("Not enough option prices in the window to build hedge structures.")
+        else:
+            st.markdown(f"**Hedge structures on {index} (expiry {expiry:%d %b}, priced at LTP, one lot)**")
+            cols = ["Structure", "Legs", "Net premium / lot", "Max loss / lot (alone)", "Worst case with 1 lot exposure",
+                    "Lots in capital", "Capital at risk", "Note"]
+            table = pd.DataFrame(rows)[cols]
+            if exposure is None:
+                table = table.drop(columns=["Worst case with 1 lot exposure"])
+            st.dataframe(table, hide_index=True, width="stretch")
+            st.markdown("**P&L per lot at expiry if the index moves** " +
+                        ("(hedge plus 1 lot of your exposure)" if exposure else "(hedge alone)"))
+            st.dataframe(hg.scenario_table(payoffs, spot, exposure, lot), hide_index=True, width="stretch")
+            st.caption("Net premium: positive = you pay, negative = you receive. Sold options (collar, credit spreads) need margin, "
+                       "which is not calculated here. Sell prices are LTP; real fills are usually a little worse.")
+
+        # ---- calendar spread
+        st.markdown("**Calendar spread (sell near expiry, buy next expiry, same strike)**")
+        later = [e for e in expiries if e > expiry]
+        if not later:
+            st.caption("No later expiry is listed for this index, so a calendar spread cannot be priced.")
+            return
+        k1, k2, k3 = st.columns(3)
+        cal_type = k1.radio("Option type", ["PE", "CE"], index=1 if exposure == "short" else 0, horizontal=True, key="hg_cal_type")
+        strikes = sorted(chain["strike"].unique())
+        near_k = [x for x in strikes if abs(x - atm) <= 5 * step]
+        strike = k2.selectbox("Strike", near_k, index=near_k.index(atm) if atm in near_k else 0,
+                              format_func=lambda x: f"{x:,.0f}", key="hg_cal_strike")
+        far = k3.selectbox("Far expiry", later, format_func=lambda d: d.strftime("%d %b %Y"), key="hg_cal_far")
+        near_row = chain[(chain["type"] == cal_type) & (chain["strike"] == strike)]
+        far_c = contracts[(contracts["expiry"] == far) & (contracts["strike"] == strike) & (contracts["instrument_type"] == cal_type)]
+        if near_row.empty or far_c.empty:
+            st.caption("This strike is not listed in both expiries.")
+            return
+        sym = far_c.iloc[0]["tradingsymbol"]
+        cache = state.setdefault("cal_cache", {})
+        hit = cache.get(sym)
+        try:
+            if not hit or time.time() - hit[0] > 30:
+                _oc_quote_gap(state)
+                q = kite.quote([f"{oc.INDEX_CONFIG[index]['exchange']}:{sym}"])
+                cache[sym] = hit = (time.time(), (next(iter(q.values())) or {}).get("last_price"))
+        except Exception as e:
+            st.warning(f"Could not price the far leg: {type(e).__name__}: {str(e)[:150]}")
+            return
+        near_p, far_p = float(near_row.iloc[0]["ltp"] or 0), hit[1]
+        cal = hg.calendar_spread(cal_type, float(strike), near_p, far_p, spot, hg.years_to(expiry, now_ist),
+                                 hg.years_to(far, now_ist), lot, capital)
+        if not cal:
+            st.info("The two prices cannot be valued (missing LTP, or the far leg is cheaper than the near leg).")
+            return
+        m = st.columns(5)
+        m[0].metric("Net debit / lot", f"₹{cal['debit_per_lot']:,.0f}", f"{cal['debit']:.2f} per unit", delta_color="off")
+        m[1].metric("Max loss / lot", f"₹{cal['max_loss_per_lot']:,.0f}")
+        m[2].metric("Lots in capital", cal["lots"])
+        m[3].metric("IV near", "n/a" if cal["iv_near"] is None else f"{cal['iv_near']}%")
+        m[4].metric("IV far", f"{cal['iv_far']}%")
+        st.markdown(f"**Estimated P&L per lot at the near expiry ({expiry:%d %b}) if the index moves**")
+        st.dataframe(pd.DataFrame([cal["scenarios"]]), hide_index=True, width="stretch")
+        st.caption("A calendar spread is a time-decay / range trade: it earns most when the index finishes near the strike at the "
+                   "near expiry and loses up to the debit if it moves far in either direction. It is NOT crash protection. "
+                   "The table is a Black-Scholes estimate (far leg revalued with its own implied volatility held constant), "
+                   "not exchange data. Paper analysis, not advice.")
+
+
 def render_option_chain_tab(kite_mgr):
-    st.subheader("Index option chain: NIFTY and SENSEX")
+    st.subheader("Index option chain: NIFTY, SENSEX and BANKNIFTY")
     if not (kite_mgr.is_authenticated and kite_mgr.kite is not None):
         st.info("Log in to Kite Connect in the sidebar. The option chain uses live Kite quotes and open interest.")
         return
@@ -5233,6 +5317,11 @@ def render_option_chain_tab(kite_mgr):
     st.caption(f"Expiry {expiry:%d %b %Y} · lot size {int(shown['lot'].iloc[0])} · "
                f"Zone: ATM, ITM-n or OTM-n = n strikes from the money · OI chg is {'since the earlier snapshot' if intraday else 'vs previous close'} · "
                f"updated {now_indian():%H:%M:%S} IST")
+
+    try:
+        _render_hedge(state, kite, index, chain_all, spot, atm, cfg["step"], view, expiry, contracts, expiries, now_ist)
+    except Exception as e:
+        st.warning(f"Hedge section could not be built: {type(e).__name__}: {str(e)[:150]}")
 
 
 def initialize_application():
