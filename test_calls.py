@@ -1,6 +1,7 @@
 import sys, datetime as dt, tempfile, os
 sys.path.insert(0, sys.argv[1])
 import pandas as pd, option_chain as oc
+oc.PAUSE_AFTER_LOSSES = 99   # old flow tests exit logic only; new controls are tested at the end
 IST = dt.timezone(dt.timedelta(hours=5, minutes=30))
 def T(h, m, s=0, d=2): return dt.datetime(2026, 12, d, h, m, s, tzinfo=IST)   # Dec 2 2026 = Wednesday
 
@@ -63,4 +64,29 @@ assert oc.in_call_window(T(10, 0, d=5)) is False and oc.in_call_window(T(10, 0))
 # persistence
 b4 = oc.SignalBook(path); assert len(b4.signals) == len(b.signals) and b4.used_strikes("2026-12-02", "SENSEX", exp) == {83500., 83600., 83400., 83700.}
 print(b.history("2026-12-02")[["time", "symbol", "entry", "sl", "t1", "t2", "status", "pnl_per_lot"]].to_string())
-print("stats", b.stats("2026-12-02")); print("CALL TESTS OK")
+print("stats", b.stats("2026-12-02"))
+bd = b.breakdown("2026-12-02"); assert set(bd.Type) == {"CE", "PE"} and bd[(bd.Index == "SENSEX") & (bd.Type == "PE")]["Closed"].iloc[0] == 3
+assert len(b.history("2026-12-02", "SENSEX", "CE")) == 1 and len(b.history("2026-12-02", "NIFTY")) == 0
+assert os.path.exists(path.replace(".json", ".csv")) and len(pd.read_csv(path.replace(".json", ".csv"))) == 4
+
+# --- new risk controls
+oc.PAUSE_AFTER_LOSSES = 2
+def fresh(): return oc.SignalBook()
+# pause after 2 losses in a row
+r = fresh(); issue2 = lambda t, e=exp: r.maybe_issue("SENSEX", e, bear, mk_chain(), spot, 83500., 100, t)
+issue2(T(9, 31)); assert issue2(T(9, 34))                      # call 1 (pending set at 9:31)
+bad = mk_chain(pe_atm=100); r.update("SENSEX", bad, 83500., bear, T(9, 40)); assert r.signals[0]["status"] == "SL HIT"
+assert issue2(T(9, 50))                                         # call 2 allowed (ITM-1)
+bad2 = mk_chain(); bad2.loc[(bad2.strike == 83600) & (bad2.type == "PE"), "ltp"] = 50.
+r.update("SENSEX", bad2, 83500., bear, T(10, 0)); assert r.signals[1]["status"] == "SL HIT"
+assert issue2(T(10, 30)) is None and "paused" in r._blocked("SENSEX", exp, T(10, 30))
+# daily cap
+oc.PAUSE_AFTER_LOSSES = 99; oc.MAX_CALLS_PER_INDEX_DAY = 2
+assert issue2(T(10, 30)) is None and "cap" in r._blocked("SENSEX", exp, T(10, 30))
+oc.MAX_CALLS_PER_INDEX_DAY = 4
+# expiry day: no new call after 13:30, fine before and on other days
+q = fresh(); expd = dt.date(2026, 12, 2)
+q.maybe_issue("SENSEX", expd, bear, mk_chain(), spot, 83500., 100, T(13, 40)); assert q.maybe_issue("SENSEX", expd, bear, mk_chain(), spot, 83500., 100, T(13, 44)) is None
+assert "expiry day" in q._blocked("SENSEX", expd, T(13, 44)) and q._blocked("SENSEX", exp, T(13, 44)) is None
+q2 = fresh(); q2.maybe_issue("SENSEX", expd, bear, mk_chain(), spot, 83500., 100, T(13, 0)); assert q2.maybe_issue("SENSEX", expd, bear, mk_chain(), spot, 83500., 100, T(13, 3))
+print("CALL TESTS OK")
