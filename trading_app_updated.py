@@ -4905,12 +4905,124 @@ def _oc_state():
 OC_SIGNAL_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "option_call_history.json")
 
 
-def _render_call_book(book, index, now_ist):
-    """Trade calls: open call card(s) with entry / stop / targets / exit rules, and the call history."""
-    st.markdown("**Trade calls: BUY options, 9:30 AM to 3:00 PM (a strike is never repeated on the same day)**")
+def _oc_quote_gap(state, gap=1.1):
+    """Kite allows about one quote call per second. Every quote call in this tab waits for the gap first."""
+    wait = gap - (time.time() - state.get("last_q", 0.0))
+    if wait > 0:
+        time.sleep(wait)
+    state["last_q"] = time.time()
+
+
+def _oc_scan_index(kite, index, state, now_ist):
+    """Light scan of one index on its NEAREST expiry (used for trade calls, independent of what the tab displays).
+    Returns {'chain', 'view', 'spot', 'atm', 'expiry'} or None. At most one scan per index every 15 seconds."""
+    cfg = oc.INDEX_CONFIG[index]
+    scans = state.setdefault("scan", {})
+    last = state.setdefault("scan_ts", {}).get(index, 0.0)
+    if time.time() - last < 15 and index in scans:
+        return None
+    cached = state["contracts"].get(index)
+    if not cached or cached[0] != now_ist.date():
+        _oc_quote_gap(state)
+        state["contracts"][index] = (now_ist.date(), oc.load_contracts(kite, index))
+    contracts = state["contracts"][index][1]
+    expiries = oc.list_expiries(contracts, now_ist.date(), 1)
+    if not expiries:
+        return None
+    expiry = expiries[0]
+    key = (index, expiry)
+    saved = state.setdefault("scan_win", {}).get(key)
+    spot_q = None
+    if saved:
+        _oc_quote_gap(state)
+        quotes = oc.fetch_quotes(kite, cfg["exchange"], saved["df"]["tradingsymbol"].tolist(), [cfg["spot_key"]])
+        spot_q = oc.parse_spot(quotes, index)
+    if not saved or not spot_q or not spot_q["ltp"] or abs(spot_q["ltp"] - saved["atm"]) > 3 * cfg["step"]:
+        _oc_quote_gap(state)
+        spot_q = oc.fetch_spot(kite, index)
+        if not spot_q["ltp"]:
+            return None
+        wdf, atm = oc.select_window(contracts, expiry, spot_q["ltp"], 12)
+        saved = {"df": wdf, "atm": atm}
+        state["scan_win"][key] = saved
+        _oc_quote_gap(state)
+        quotes = oc.fetch_quotes(kite, cfg["exchange"], wdf["tradingsymbol"].tolist(), [cfg["spot_key"]])
+        spot_q = oc.parse_spot(quotes, index)
+    wdf, atm, spot = saved["df"], saved["atm"], spot_q["ltp"]
+    # previous-day OI only for the strikes the bias score uses (ATM +/- BIAS_STRIKES); cached for the day
+    lo, hi = atm - oc.BIAS_STRIKES * cfg["step"], atm + oc.BIAS_STRIKES * cfg["step"]
+    toks = [int(t) for t in wdf[(wdf["strike"] >= lo) & (wdf["strike"] <= hi)]["instrument_token"]]
+    day = now_ist.date()
+    missing = [t for t in toks if (day, t) not in state["prev_oi"]]
+    if missing:
+        oc.fetch_prev_oi(kite, missing, state["prev_oi"], day)
+    prev_oi = {t: state["prev_oi"].get((day, t)) for t in toks}
+    all_strikes = sorted(contracts[contracts["expiry"] == expiry]["strike"].unique())
+    chain = oc.build_chain(wdf, quotes, cfg["exchange"], prev_oi, state["snap"], atm, all_strikes)
+    if not len(chain):
+        return None
+    view = oc.analyze(chain, spot, spot_q["change_pct"], atm, cfg["step"])
+    res = {"chain": chain, "view": view, "spot": spot, "atm": atm, "expiry": expiry, "time": now_ist}
+    state["scan"][index] = res
+    state["scan_ts"][index] = time.time()
+    return res
+
+
+def _oc_run_calls(kite_mgr, state, book, now_ist):
+    """Scan NIFTY and SENSEX, update open calls, issue new ones. Runs on every refresh while the app is open."""
+    errs = state.setdefault("scan_err", {})
+    if not (kite_mgr.is_authenticated and kite_mgr.kite is not None):
+        return
+    if now_ist.weekday() >= 5 or not market_open():
+        return
+    for index, cfg in oc.INDEX_CONFIG.items():
+        try:
+            res = _oc_scan_index(kite_mgr.kite, index, state, now_ist)
+            errs.pop(index, None)
+        except Exception as e:
+            errs[index] = f"{type(e).__name__}: {str(e)[:120]}"
+            continue
+        if not res:
+            continue
+        book.update(index, res["chain"], res["spot"], res["view"], now_ist)
+        book.maybe_issue(index, res["expiry"], res["view"], res["chain"], res["spot"], res["atm"], cfg["step"], now_ist)
+
+
+def _render_call_book(book, state, now_ist):
+    """Trade calls for NIFTY and SENSEX: scanner status, open calls (entry / stop / targets / exit rules), history."""
+    st.markdown("**Trade calls: NIFTY and SENSEX, CE and PE, 9:30 AM to 3:00 PM (a strike is never repeated on the same day)**")
     if not oc.in_call_window(now_ist):
         st.caption("Outside the 9:30 AM to 3:00 PM IST window: no new calls are issued. History is shown below.")
-    for sig in book.open_calls(index):
+
+    # scanner status: what each index looks like right now and whether a call is allowed
+    rows = []
+    for index in oc.INDEX_CONFIG:
+        r = state.get("scan", {}).get(index)
+        err = state.get("scan_err", {}).get(index)
+        if err:
+            rows.append({"Index": index, "Status": f"scan error: {err}"})
+            continue
+        if not r:
+            rows.append({"Index": index, "Status": "waiting for first scan (market hours, Kite login needed)"})
+            continue
+        v = r["view"]
+        blocked = book._blocked(index, r["expiry"], now_ist)
+        if book.open_calls(index):
+            note = "call open"
+        elif blocked:
+            note = blocked
+        elif v["direction"] in ("BULLISH", "BEARISH") and v["strength"] in oc.CALL_MIN_STRENGTH:
+            note = f"{'CE' if v['direction'] == 'BULLISH' else 'PE'} call when the direction has held {oc.CALL_CONFIRM_S // 60} min"
+        else:
+            note = "no call: build-up not strong enough"
+        rows.append({"Index": index, "Expiry": f"{r['expiry']:%d %b}", "Spot": round(r["spot"], 2),
+                     "View": v["direction"], "Strength": v["strength"],
+                     "Score": None if v["score"] is None else round(v["score"], 2),
+                     "Last scan": f"{r['time']:%H:%M:%S}", "Status": note})
+    st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
+
+    open_calls = book.open_calls()
+    for sig in open_calls:
         ltp = sig.get("last_ltp") or sig["entry"]
         pnl = (ltp - sig["entry"]) * sig["lot"]
         tone = "#16a34a" if sig["type"] == "CE" else "#dc2626"
@@ -4918,37 +5030,49 @@ def _render_call_book(book, index, now_ist):
         st.markdown(
             f"<div style='padding:12px 16px;border-left:4px solid {tone};background:#161c26;border-radius:6px;margin:6px 0'>"
             f"<b style='color:{tone};font-size:17px'>BUY {sig['type']} {sig['symbol']}</b> "
-            f"&nbsp; <span style='color:#93a0b4'>issued {sig['time']} · {sig['zone']} · {sig['strength']} · {sig['basis']}</span><br>"
+            f"&nbsp; <span style='color:#93a0b4'>{sig['index']} · issued {sig['time']} · {sig['zone']} · {sig['strength']} · {sig['basis']}</span><br>"
             f"<b>Entry</b> {sig['entry']:.2f} &nbsp;|&nbsp; <b>SL</b> {sig['sl_now']:.2f}"
             f"{' (moved to cost)' if sig['t1_hit'] else ''} &nbsp;|&nbsp; <b>T1</b> {sig['t1']:.2f} &nbsp;|&nbsp; "
             f"<b>T2</b> {sig['t2']:.2f} &nbsp;|&nbsp; LTP {ltp:.2f} &nbsp;|&nbsp; "
             f"<b style='color:{'#16a34a' if pnl >= 0 else '#dc2626'}'>{pnl:+,.0f} per lot</b><br>"
-            f"<span style='color:#93a0b4'>Exit if: premium hits SL or T2 · {index} goes {side} {sig['spot_invalid']:,.0f} · "
+            f"<span style='color:#93a0b4'>Exit if: premium hits SL or T2 · {sig['index']} goes {side} {sig['spot_invalid']:,.0f} · "
             f"build-up turns the other way · 3:00 PM. At T1 take part profit and move the stop to cost.</span></div>",
             unsafe_allow_html=True)
-    if not book.open_calls(index):
-        st.caption("No open call on this index. A call appears when the build-up holds one direction "
-                   f"(Moderate or Strong) for {oc.CALL_CONFIRM_S // 60} minutes inside the window.")
+    if not open_calls:
+        st.caption("No open call right now.")
 
-    all_days = st.checkbox("Show history of all days", value=False, key="oc_hist_all")
-    hist = book.history(None if all_days else now_ist.date())
-    stt = book.stats(None if all_days else now_ist.date())
+    # ---- history
+    st.markdown("**Option trade history**")
+    f1, f2, f3 = st.columns(3)
+    idx_f = f1.selectbox("Index", ["All", *oc.INDEX_CONFIG], key="oc_hist_index")
+    type_f = f2.selectbox("Type", ["All", "CE", "PE"], key="oc_hist_type")
+    all_days = f3.checkbox("All days", value=False, key="oc_hist_all")
+    day = None if all_days else now_ist.date()
+    hist = book.history(day, None if idx_f == "All" else idx_f, None if type_f == "All" else type_f)
+    stt = book.stats(day)
     m = st.columns(4)
     m[0].metric("Calls", len(hist))
     m[1].metric("Closed / wins", f"{stt['closed']} / {stt['wins']}")
     m[2].metric("Open", stt["open"])
     m[3].metric("Net per lot (closed)", f"{stt['pnl_per_lot']:+,.0f}")
+    bd = book.breakdown(day)
+    if bd["Closed"].sum():
+        st.dataframe(bd, hide_index=True, width="stretch")
     if len(hist):
-        cols = {"date": "Date", "time": "Time", "index": "Index", "symbol": "Contract", "zone": "Zone", "strength": "Strength",
-                "entry": "Entry", "sl": "SL", "t1": "T1", "t2": "T2", "spot_entry": "Spot at entry",
+        cols = {"date": "Date", "time": "Time", "index": "Index", "type": "Type", "symbol": "Contract", "zone": "Zone",
+                "strength": "Strength", "entry": "Entry", "sl": "SL", "t1": "T1", "t2": "T2", "spot_entry": "Spot at entry",
                 "spot_invalid": "Index SL", "status": "Status", "exit_price": "Exit", "exit_time": "Exit time",
                 "pnl_per_lot": "P&L per lot"}
         table = hist[[c for c in cols if c in hist.columns]].rename(columns=cols)
         st.dataframe(table, hide_index=True, width="stretch", height=min(60 + 36 * len(table), 420))
+        st.download_button("Download history (CSV)", pd.DataFrame(book.signals).to_csv(index=False).encode("utf-8"),
+                           file_name=f"option_call_history_{now_ist:%Y%m%d}.csv", mime="text/csv", key="oc_hist_dl")
     else:
-        st.caption("No calls yet.")
-    st.caption("Calls are tracked only while this tab is open and refreshing; stops and targets are checked against the "
-               "latest price at each refresh, so a fast spike between refreshes can be missed. Paper analysis, not advice.")
+        st.caption("No calls match this filter.")
+    st.caption("History is saved to option_call_history.json and .csv next to the app, so it survives page reloads. "
+               f"Risk controls: max {oc.MAX_CALLS_PER_INDEX_DAY} calls per index per day, pause after {oc.PAUSE_AFTER_LOSSES} "
+               f"losses in a row, no new calls after {oc.EXPIRY_DAY_LAST_CALL:%H:%M} on expiry day. Stops and targets are checked "
+               "at each refresh, so a fast spike between refreshes can be missed. Paper analysis, not advice.")
 
 
 def render_option_chain_tab(kite_mgr):
@@ -4957,6 +5081,8 @@ def render_option_chain_tab(kite_mgr):
         st.info("Log in to Kite Connect in the sidebar. The option chain uses live Kite quotes and open interest.")
         return
     state = _oc_state()
+    state.setdefault("book", oc.SignalBook(OC_SIGNAL_FILE))
+    _oc_run_calls(kite_mgr, state, state["book"], now_indian())      # NIFTY and SENSEX, whichever index is displayed
     c1, c2, c3, c4 = st.columns([1, 1, 1, 1])
     index = c1.selectbox("Index", list(oc.INDEX_CONFIG), key="oc_index")
     n_show = c3.slider("Strikes each side", 3, 12, 8, key="oc_n")
@@ -4986,10 +5112,11 @@ def render_option_chain_tab(kite_mgr):
         spot_q = None
         if saved:
             syms = saved["df"]["tradingsymbol"].tolist()
+            _oc_quote_gap(state)
             quotes = oc.fetch_quotes(kite, cfg["exchange"], syms, [cfg["spot_key"]])
             spot_q = oc.parse_spot(quotes, index)
         if not saved or not spot_q or not spot_q["ltp"] or abs(spot_q["ltp"] - saved["center"]) > 3 * cfg["step"]:
-            time.sleep(1.1)       # respect the quote limit before the second call
+            _oc_quote_gap(state)  # respect the quote limit before the next call
             spot_q = oc.fetch_spot(kite, index)
             if not spot_q["ltp"]:
                 st.warning("Kite returned no index price.")
@@ -4997,7 +5124,7 @@ def render_option_chain_tab(kite_mgr):
             wdf, atm = oc.select_window(contracts, expiry, spot_q["ltp"], wide_n)
             saved = {"df": wdf, "atm": atm, "center": atm}
             state["window"][win_key] = saved
-            time.sleep(1.1)
+            _oc_quote_gap(state)
             quotes = oc.fetch_quotes(kite, cfg["exchange"], wdf["tradingsymbol"].tolist(), [cfg["spot_key"]])
         spot, atm, wdf = spot_q["ltp"], saved["atm"], saved["df"]
         all_strikes = sorted(contracts[contracts["expiry"] == expiry]["strike"].unique())
@@ -5019,10 +5146,8 @@ def render_option_chain_tab(kite_mgr):
 
     shown = chain_all[(chain_all["strike"] >= atm - n_show * cfg["step"]) & (chain_all["strike"] <= atm + n_show * cfg["step"])]
     view = oc.analyze(chain_all, spot, spot_q["change_pct"], atm, cfg["step"])
-    book = state.setdefault("book", oc.SignalBook(OC_SIGNAL_FILE))
+    book = state["book"]
     now_ist = now_indian()
-    book.update(index, chain_all, spot, view, now_ist)
-    book.maybe_issue(index, expiry, view, chain_all, spot, atm, cfg["step"], now_ist)
     have_int = view["intraday_score"] is not None
     intraday = (basis == "Intraday") and have_int
     bcol = "i_buildup" if intraday else "buildup"
@@ -5060,7 +5185,7 @@ def render_option_chain_tab(kite_mgr):
                "the premium collected. The paper engine trades cash stocks only; index options are shown for analysis.")
 
     # ---- timed trade calls with history
-    _render_call_book(book, index, now_ist)
+    _render_call_book(book, state, now_ist)
 
     # ---- build-up summary and chart
     left, right = st.columns([1, 1])
