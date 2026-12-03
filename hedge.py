@@ -134,7 +134,7 @@ def analyse(name, legs, spot, lot, exposure, capital, note=""):
         "Max loss / lot (alone)": "unlimited" if unlimited else round(max_loss_alone, 0),
         "Worst case with 1 lot exposure": None if combined_worst is None else round(combined_worst, 0),
         "Risk basis": basis, "Lots in capital": lots,
-        "Capital at risk": None if not risk else round(lots * risk, 0), "Note": note,
+        "Capital at risk": None if not risk else round(lots * risk, 0), "Note": note, "_legs": legs,
     }
     return row, (lambda s, _l=legs, _lot=lot: expiry_pnl(_l, s, _lot))
 
@@ -226,3 +226,132 @@ def calendar_spread(opt_type, strike, near_premium, far_premium, spot, t_near, t
         "lots": int(capital // risk) if risk > 0 else 0, "max_loss_per_lot": round(risk, 0),
         "scenarios": scen, "pnl": pnl,
     }
+
+
+# ----------------------------------------------------------------------------------------------- one simple recommendation
+HEDGE_KINDS = ("Protective", "Collar", "Put debit", "Call debit")     # structures that actually protect an exposure
+
+
+def recommend(rows, payoffs, spot, lot, exposure, amount, budget):
+    """Pick ONE hedge for an index exposure of `amount` rupees (long or short) within `budget` rupees.
+    Rule: size = exposure / lot value (rounded, at least 1 lot); among the hedges whose cost fits the budget choose the one
+    with the smallest worst-case loss over a +/-10% index move; also report the cheapest one as an alternative.
+    status: ok | too_small (exposure is under half a lot) | over_budget | no_exposure."""
+    notional = spot * lot
+    res = {"notional": notional, "lots_needed": (amount / notional) if notional else 0.0, "hedge_lots": 0, "coverage": None}
+    if exposure not in ("long", "short") or not amount or amount <= 0 or not rows:
+        res["status"] = "no_exposure"
+        return res
+    d = 1 if exposure == "long" else -1
+    lots_needed = res["lots_needed"]
+    hedge_lots = 0 if lots_needed < 0.5 else max(1, int(round(lots_needed)))
+    info_lots = hedge_lots or 1
+    grid = _grid(spot)
+    cands = [r for r in rows if r["Structure"].startswith(HEDGE_KINDS)]
+    evaluated = []
+    for r in cands:
+        fn = payoffs[r["Structure"]]
+        pnl = [d * (s - spot) / spot * amount + info_lots * fn(s) for s in grid]
+        evaluated.append({"row": r, "cost": r["Net premium / lot"] * info_lots, "worst": -min(pnl)})
+    res.update({"hedge_lots": hedge_lots, "coverage": info_lots * notional / amount, "candidates": len(evaluated)})
+    if not evaluated:
+        res["status"] = "no_exposure"
+        return res
+    if not hedge_lots:
+        res["status"] = "too_small"
+        prot = [e for e in evaluated if e["row"]["Structure"].startswith("Protective")]
+        res["one_lot_cost"] = min((e["cost"] for e in prot), default=None)
+        return res
+    afford = [e for e in evaluated if e["cost"] <= budget]
+    if not afford:
+        res["status"] = "over_budget"
+        res["cheapest_cost"] = min(e["cost"] for e in evaluated)
+        return res
+    best = min(afford, key=lambda e: (e["worst"], e["cost"]))
+    cheap = min((e for e in afford if e is not best), key=lambda e: (e["cost"], e["worst"]), default=None)
+    fn = payoffs[best["row"]["Structure"]]
+    scen = {"Without hedge": {}, "With hedge": {}}
+    for m in MOVES_PCT:
+        base = d * m / 100.0 * amount
+        scen["Without hedge"][move_label(m)] = round(base, 0)
+        scen["With hedge"][move_label(m)] = round(base + hedge_lots * fn(spot * (1 + m / 100.0)), 0)
+    name = best["row"]["Structure"]
+    res.update({
+        "status": "ok", "name": name, "legs": best["row"]["Legs"],
+        "kind": "protective" if name.startswith("Protective") else "collar" if name.startswith("Collar") else "spread",
+        "cost": round(best["cost"], 0), "cost_pct": best["cost"] / amount * 100, "worst_hedged": round(best["worst"], 0),
+        "worst_unhedged": round(amount * GRID_PCT, 0), "scenarios": pd.DataFrame(scen).T,
+        "alt": None if cheap is None else {"name": cheap["row"]["Structure"], "legs": cheap["row"]["Legs"],
+                                           "cost": round(cheap["cost"], 0), "worst": round(cheap["worst"], 0)},
+    })
+    return res
+
+
+# ----------------------------------------------------------------------------------------------- strikes, margin hints, adjustments
+def wall_strikes(chain, spot, atm, step, support, resistance):
+    """(support-side strike, resistance-side strike) used by the structures and the calendar rows."""
+    return (_wall_strike(chain, "PE", support, atm, step, "down"), _wall_strike(chain, "CE", resistance, atm, step, "up"))
+
+
+# Margin in plain words (no numbers: the exchange margin changes daily; exact figures come from the broker's margin API)
+MARGIN_HINT = {
+    "Protection": "None: you only pay the premium",
+    "Debit spread": "Low: the sold leg is covered by the bought leg",
+    "Collar": "Needed for the sold leg (no cover from the bought leg of the other side)",
+    "Credit spread": "Reduced: about the spread width, far less than a naked short",
+    "Calendar": "Reduced: the far-month long leg covers the near-month short leg",
+}
+
+
+def kind_of(name):
+    if name.startswith("Protective"):
+        return "Protection"
+    if name.startswith("Collar"):
+        return "Collar"
+    if name.startswith(("Put debit", "Call debit")):
+        return "Debit spread"
+    if name.startswith(("Bear call", "Bull put")):
+        return "Credit spread"
+    return "Calendar"
+
+
+ROLL_NOTE = "Roll to the next expiry when 1 day or less is left."
+
+
+def adjustment(name, legs, spot, strike=None):
+    """When to adjust, with index levels. Rules of thumb for paper analysis, not exchange rules."""
+    f = lambda x: f"{x:,.0f}"
+    kind = kind_of(name)
+    buys = [l for l in legs if l.get("action") == "BUY"]
+    sells = [l for l in legs if l.get("action") == "SELL"]
+    if kind == "Protection":
+        k, ty = legs[0]["strike"], legs[0]["type"]
+        if ty == "PE":
+            return (f"Index >= {f(k * 1.015)}: protection is too far below, roll the put up to the new ATM. "
+                    f"Index <= {f(k * 0.98)}: book the put profit or roll it down. {ROLL_NOTE}")
+        return (f"Index <= {f(k * 0.985)}: protection is too far above, roll the call down to the new ATM. "
+                f"Index >= {f(k * 1.02)}: book the call profit or roll it up. {ROLL_NOTE}")
+    if kind == "Collar":
+        b, s_ = buys[0], sells[0]
+        if b["type"] == "PE":
+            return (f"Index >= {f(s_['strike'] * 0.995)}: the sold call is near the money, buy it back or roll it up. "
+                    f"Index <= {f(b['strike'])}: the put is in profit, book it or roll down. {ROLL_NOTE}")
+        return (f"Index <= {f(s_['strike'] * 1.005)}: the sold put is near the money, buy it back or roll it down. "
+                f"Index >= {f(b['strike'])}: the call is in profit, book it or roll up. {ROLL_NOTE}")
+    if kind == "Debit spread":
+        b, s_ = buys[0], sells[0]
+        if b["type"] == "PE":
+            return (f"Index <= {f(s_['strike'])}: maximum profit reached, close or roll down. "
+                    f"Index >= {f(b['strike'] * 1.015)}: roll the spread up. {ROLL_NOTE}")
+        return (f"Index >= {f(s_['strike'])}: maximum profit reached, close or roll up. "
+                f"Index <= {f(b['strike'] * 0.985)}: roll the spread down. {ROLL_NOTE}")
+    if kind == "Credit spread":
+        s_ = sells[0]
+        if s_["type"] == "CE":
+            return (f"Index >= {f(s_['strike'] * 0.997)}: loss is growing, close or roll up and out. "
+                    f"Book profit when about 60% of the credit has decayed. {ROLL_NOTE}")
+        return (f"Index <= {f(s_['strike'] * 1.003)}: loss is growing, close or roll down and out. "
+                f"Book profit when about 60% of the credit has decayed. {ROLL_NOTE}")
+    k = strike if strike is not None else legs[0]["strike"]
+    return (f"Index outside {f(k * 0.99)} to {f(k * 1.01)}: move the calendar to the new ATM strike or close it. "
+            f"Near expiry 1 day or less: close it or sell the next near-expiry option against the long leg.")
