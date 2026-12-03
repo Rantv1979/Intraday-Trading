@@ -24,7 +24,9 @@ import pandas as pd
 INDEX_CONFIG = {
     "NIFTY": {"exchange": "NFO", "name": "NIFTY", "spot_key": "NSE:NIFTY 50", "step": 50},
     "SENSEX": {"exchange": "BFO", "name": "SENSEX", "spot_key": "BSE:SENSEX", "step": 100},
+    "BANKNIFTY": {"exchange": "NFO", "name": "BANKNIFTY", "spot_key": "NSE:NIFTY BANK", "step": 100},
 }
+CALL_INDICES = ("NIFTY", "SENSEX")     # trade calls are scanned for these; BANKNIFTY is chain + hedge only
 
 PRICE_BAND_PCT = 0.25      # premium moves smaller than this are treated as flat
 OI_BAND_PCT = 0.50         # OI moves smaller than this are treated as unchanged
@@ -409,7 +411,7 @@ class SignalBook:
         rows = [s for s in self.signals if (day is None or s["date"] == str(day)) and s["status"] not in _OPEN
                 and s.get("pnl_per_lot") is not None]
         out = []
-        for index in INDEX_CONFIG:
+        for index in CALL_INDICES:
             for t in ("CE", "PE"):
                 sub = [s["pnl_per_lot"] for s in rows if s["index"] == index and s["type"] == t]
                 out.append({"Index": index, "Type": t, "Closed": len(sub), "Wins": sum(1 for x in sub if x > 0),
