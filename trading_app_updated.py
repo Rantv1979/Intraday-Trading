@@ -4703,34 +4703,10 @@ def render_terminal_dashboard(trader):
         ["In", "Out", "Symbol", "Side", ">Qty", ">Entry", ">Exit", "Exit reason", ">Gross", ">Charges", ">Net", ">Net R",
          "Strategy"], rows, "No trades closed today."), "times in IST"))
 
-    # ---------------- signal tape
+    # ---------------- signal log: the details live in the CSV, only the download button is shown
     sig = db.load_signals(today)
-    rows = []
-    if len(sig):
-        counts = sig.groupby(["status", "reason"]).size().sort_values(ascending=False)
-        count_rows = [[str(v), (status, "up" if status == "TRADED" else "warn"), reason]
-                      for (status, reason), v in counts.items()]
-        newest = sig.assign(_o=(sig["status"] != "TRADED").astype(int)).sort_values(["last_time", "_o"], ascending=[False, True])
-        for s in newest.head(60).to_dict("records"):
-            rows.append([
-                str(s["last_time"]), str(s["symbol"]).replace(".NS", ""),
-                (s["action"], "up" if s["action"] == "BUY" else "dn"),
-                (s["status"], "up" if s["status"] == "TRADED" else "warn"), s["reason"], s["detail"] or "",
-                _val(s["quality_score"], "{:.0f}"), _val(s["rel_strength"], "{:+.2f}%"), s["prev_day_zone"] or "-",
-                _val(s["tod_volume"], "{:.1f}x"), _val(s["cost_risk_pct"], "{:.0f}%"), s["strategy"], str(s["seen_count"]),
-            ])
-        c1, c2 = st.columns([2, 3])
-        with c1:
-            _term_html(term_panel("Why signals were taken or rejected", term_table(["Signals", "Outcome", "Reason"], count_rows, wrap=True),
-                             "today"))
-        with c2:
-            top = [[r[0][:5], r[1], r[2], r[3], r[6], r[4]] for r in rows]
-            _term_html(term_panel("Latest signals", term_table(["Time", "Symbol", "Side", "Outcome", ">Quality", "Reason"], top, wrap=True),
-                             f"newest {len(top)}"))
-        st.download_button("⬇️ Download today's signal log (CSV)", sig.to_csv(index=False).encode("utf-8"),
-                           file_name=f"signal_log_{today}.csv", mime="text/csv", key="signal_log_dl")
-    else:
-        _term_html(term_panel("Signals today", term_table([], [], "No signals logged today. They appear as the scanner runs.")))
+    st.download_button("⬇️ Download today's signal log (CSV)", sig.to_csv(index=False).encode("utf-8"),
+                       file_name=f"signal_log_{today}.csv", mime="text/csv", key="signal_log_dl", disabled=not len(sig))
 
     # ---------------- performance
     period = st.radio("Performance period", ["Today", "Last 5 trading days", "All history"], horizontal=True, key="term_period")
@@ -4892,10 +4868,47 @@ def render_backtest_gate_tab(trader):
 
 
 # ======================================================================================================
-# Option chain tab (NIFTY / SENSEX, from Kite Connect)
+# Option chain tab (NIFTY / SENSEX / BANKNIFTY, from Kite Connect): clean, colourful, momentum calls
 # ======================================================================================================
-_BUILD_TONE = {"Long Build-up": "#16a34a", "Short Covering": "#65a30d", "Short Build-up": "#dc2626",
-               "Long Unwinding": "#ea580c"}
+_BUILD_TONE = {"Long Build-up": "#22c55e", "Short Covering": "#a3e635", "Short Build-up": "#f87171",
+               "Long Unwinding": "#fb923c"}
+
+OC_CSS = """
+<style>
+.oc-banner{border-radius:14px;padding:16px 20px;margin:4px 0 10px;color:#fff;display:flex;flex-wrap:wrap;gap:12px;align-items:center;justify-content:space-between}
+.oc-bull{background:linear-gradient(135deg,#065f46,#16a34a)} .oc-bear{background:linear-gradient(135deg,#7f1d1d,#dc2626)}
+.oc-flat{background:linear-gradient(135deg,#334155,#64748b)}
+.oc-dir{font-size:28px;font-weight:800;letter-spacing:.04em;line-height:1.1}
+.oc-sub{font-size:13px;opacity:.92;margin-top:4px}
+.oc-cards{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:8px;margin-bottom:12px}
+@media (max-width:900px){.oc-cards{grid-template-columns:repeat(3,minmax(0,1fr))}}
+.oc-card{border-radius:12px;padding:10px 12px;color:#fff}
+.oc-card .k{font-size:11px;letter-spacing:.08em;text-transform:uppercase;opacity:.85}
+.oc-card .v{font-size:21px;font-weight:700;line-height:1.3} .oc-card .s{font-size:11px;opacity:.88}
+.c-blue{background:linear-gradient(135deg,#1e3a8a,#2563eb)} .c-purple{background:linear-gradient(135deg,#581c87,#9333ea)}
+.c-green{background:linear-gradient(135deg,#14532d,#16a34a)} .c-red{background:linear-gradient(135deg,#7f1d1d,#dc2626)}
+.c-amber{background:linear-gradient(135deg,#78350f,#d97706)} .c-teal{background:linear-gradient(135deg,#134e4a,#0d9488)}
+table.oc-chain{width:100%;border-collapse:separate;border-spacing:0 3px;font-size:14px;text-align:center}
+.oc-chain th{font-size:11px;letter-spacing:.08em;text-transform:uppercase;color:#93a0b4;padding:4px 8px;font-weight:600}
+.oc-chain td{padding:7px 8px;color:#e6e9ee}
+.oc-chain td.ce{background:rgba(34,197,94,.10)} .oc-chain td.pe{background:rgba(248,113,113,.10)}
+.oc-chain td.itm.ce{background:rgba(34,197,94,.22)} .oc-chain td.itm.pe{background:rgba(248,113,113,.22)}
+.oc-chain td.k{background:#1d2a3d;font-weight:800;font-size:15px}
+.oc-chain tr.atm td.k{background:linear-gradient(135deg,#1e3a8a,#2563eb);color:#fff}
+.oc-chain td.l{font-weight:700} .oc-chain .bu{font-size:12px;font-weight:600} .oc-chain .none{color:#64748b}
+.oc-chain .tag{font-size:10px;margin-left:6px;opacity:.9}
+.oc-pill{display:inline-block;padding:2px 10px;border-radius:999px;font-size:12px;font-weight:600;margin:2px 4px 2px 0}
+.oc-pill.ok{background:#14532d;color:#86efac} .oc-pill.no{background:#7f1d1d;color:#fecaca} .oc-pill.na{background:#334155;color:#cbd5e1}
+.oc-box{border-radius:12px;padding:12px 16px;background:#161c26;border-left:5px solid #64748b;margin:6px 0}
+.oc-box.up{border-left-color:#22c55e;background:linear-gradient(90deg,rgba(34,197,94,.14),#161c26 55%)}
+.oc-box.dn{border-left-color:#ef4444;background:linear-gradient(90deg,rgba(239,68,68,.14),#161c26 55%)}
+.oc-box.teal{border-left-color:#14b8a6;background:linear-gradient(90deg,rgba(20,184,166,.16),#161c26 55%)}
+.oc-box.blue{border-left-color:#3b82f6;background:linear-gradient(90deg,rgba(59,130,246,.16),#161c26 55%)}
+.oc-box .t{font-size:12px;color:#93a0b4;letter-spacing:.06em;text-transform:uppercase}
+.oc-box .h{font-size:19px;font-weight:700;margin:2px 0 6px}
+.oc-box .m{color:#93a0b4;font-size:13px}
+</style>
+"""
 
 
 def _oc_state():
@@ -4914,9 +4927,27 @@ def _oc_quote_gap(state, gap=1.1):
     state["last_q"] = time.time()
 
 
+def _oc_momentum(kite, index, token, state, now_ist):
+    """Index momentum from 5-minute candles (one Kite historical call per index per minute, cached)."""
+    if not token:
+        return {"direction": "NONE", "reason": "Kite sent no instrument token for the index"}
+    cache = state.setdefault("mom_cache", {})
+    hit = cache.get(index)
+    if not hit or time.time() - hit[0] > oc.MOM_CACHE_S:
+        try:
+            hit = (time.time(), oc.fetch_index_candles(kite, token, now_ist), None)
+        except Exception as e:
+            hit = (time.time(), [], f"{type(e).__name__}: {str(e)[:100]}")
+        cache[index] = hit
+    mom = oc.momentum_view(hit[1], now_ist)
+    if hit[2]:
+        mom["reason"] = f"could not get candles from Kite ({hit[2]})"
+    return mom
+
+
 def _oc_scan_index(kite, index, state, now_ist):
     """Light scan of one index on its NEAREST expiry (used for trade calls, independent of what the tab displays).
-    Returns {'chain', 'view', 'spot', 'atm', 'expiry'} or None. At most one scan per index every 15 seconds."""
+    Returns {'chain', 'view', 'mom', 'spot', 'atm', 'expiry'} or None. At most one scan per index every 15 seconds."""
     cfg = oc.INDEX_CONFIG[index]
     scans = state.setdefault("scan", {})
     last = state.setdefault("scan_ts", {}).get(index, 0.0)
@@ -4963,88 +4994,150 @@ def _oc_scan_index(kite, index, state, now_ist):
     if not len(chain):
         return None
     view = oc.analyze(chain, spot, spot_q["change_pct"], atm, cfg["step"])
-    res = {"chain": chain, "view": view, "spot": spot, "atm": atm, "expiry": expiry, "time": now_ist}
+    mom = _oc_momentum(kite, index, spot_q.get("token"), state, now_ist)
+    res = {"chain": chain, "view": view, "mom": mom, "spot": spot, "atm": atm, "expiry": expiry, "time": now_ist}
     state["scan"][index] = res
     state["scan_ts"][index] = time.time()
     return res
 
 
 def _oc_run_calls(kite_mgr, state, book, now_ist):
-    """Scan NIFTY and SENSEX, update open calls, issue new ones. Runs on every refresh while the app is open."""
+    """Scan NIFTY and SENSEX, update open calls, issue new momentum calls. Runs on every refresh while the app is open."""
     errs = state.setdefault("scan_err", {})
     if not (kite_mgr.is_authenticated and kite_mgr.kite is not None):
         return
     if now_ist.weekday() >= 5 or not market_open():
         return
+    fresh = {}
     for index in oc.CALL_INDICES:
-        cfg = oc.INDEX_CONFIG[index]
         try:
             res = _oc_scan_index(kite_mgr.kite, index, state, now_ist)
             errs.pop(index, None)
         except Exception as e:
             errs[index] = f"{type(e).__name__}: {str(e)[:120]}"
             continue
-        if not res:
-            continue
-        book.update(index, res["chain"], res["spot"], res["view"], now_ist)
-        book.maybe_issue(index, res["expiry"], res["view"], res["chain"], res["spot"], res["atm"], cfg["step"], now_ist)
+        if res:
+            fresh[index] = res
+    for index, res in fresh.items():
+        peer = next(((r.get("mom") or {}).get("direction") for i, r in state.get("scan", {}).items()
+                     if i != index and r.get("mom")), None)
+        book.update(index, res["chain"], res["spot"], res["view"], now_ist, res.get("mom"))
+        book.maybe_issue(index, res["expiry"], res["view"], res["chain"], res["spot"], res["atm"],
+                         oc.INDEX_CONFIG[index]["step"], now_ist, res.get("mom"), peer)
 
 
-def _render_call_book(book, state, now_ist):
-    """Trade calls for NIFTY and SENSEX: scanner status, open calls (entry / stop / targets / exit rules), history."""
-    st.markdown("**Trade calls: NIFTY and SENSEX, CE and PE, 9:30 AM to 3:00 PM (a strike is never repeated on the same day)**")
-    if not oc.in_call_window(now_ist):
-        st.caption("Outside the 9:30 AM to 3:00 PM IST window: no new calls are issued. History is shown below.")
+# ----------------------------------------------------------------------------------------------- small html helpers
+def _pill(text, kind):
+    return f"<span class='oc-pill {kind}'>{html.escape(str(text))}</span>"
 
-    # scanner status: what each index looks like right now and whether a call is allowed
+
+def _check_pills(checks):
+    return "".join(_pill(("✓ " if c["ok"] else "✗ ") + c["label"], "ok" if c["ok"] else "no") for c in checks)
+
+
+def _card(key, value, sub, cls):
+    return f"<div class='oc-card {cls}'><div class='k'>{key}</div><div class='v'>{value}</div><div class='s'>{sub}</div></div>"
+
+
+def _mom_text(mom):
+    if not mom:
+        return "Momentum is scanned for NIFTY and SENSEX only"
+    if mom.get("direction") in ("BULLISH", "BEARISH"):
+        up = mom["direction"] == "BULLISH"
+        return (f"Momentum {'▲' if up else '▼'} {mom['roc_pct']:+.2f}% in 15 min · EMA9 {'above' if up else 'below'} EMA21")
+    return f"Momentum flat: {mom.get('reason') or 'no data'}"
+
+
+def _chain_html(shown, atm, spot, bcol):
+    """Compact chain: CE ltp | CE build-up | strike | PE build-up | PE ltp, green CE side, red PE side."""
+    ce = shown[shown["type"] == "CE"].set_index("strike")
+    pe = shown[shown["type"] == "PE"].set_index("strike")
+
+    def ltp(df, k):
+        v = df.at[k, "ltp"] if k in df.index else None
+        return "-" if v is None or pd.isna(v) else f"{v:,.2f}"
+
+    def chip(df, k):
+        b = df.at[k, bcol] if k in df.index else "n/a"
+        col = _BUILD_TONE.get(b)
+        if col:
+            return f"<span class='bu' style='color:{col}'>{b}</span>"
+        return "<span class='bu none'>–</span>"
+
     rows = []
-    for index in oc.CALL_INDICES:
+    for k in sorted(shown["strike"].unique()):
+        is_atm = k == atm
+        rows.append(
+            f"<tr class='{'atm' if is_atm else ''}'>"
+            f"<td class='ce l n {'itm' if k < spot else ''}'>{ltp(ce, k)}</td><td class='ce {'itm' if k < spot else ''}'>{chip(ce, k)}</td>"
+            f"<td class='k'>{k:,.0f}{'<span class=tag>ATM</span>' if is_atm else ''}</td>"
+            f"<td class='pe {'itm' if k > spot else ''}'>{chip(pe, k)}</td><td class='pe l n {'itm' if k > spot else ''}'>{ltp(pe, k)}</td></tr>")
+    head = ("<thead><tr><th>CALL price</th><th>CALL build-up</th><th>Strike</th><th>PUT build-up</th><th>PUT price</th></tr></thead>")
+    return f"<table class='oc-chain'>{head}<tbody>{''.join(rows)}</tbody></table>"
+
+
+# ----------------------------------------------------------------------------------------------- momentum calls
+def _render_calls(book, state, now_ist):
+    """Research status per index (checklist), then the open call cards."""
+    st.markdown("### 🎯 Momentum calls")
+    if not oc.in_call_window(now_ist):
+        st.caption("Outside the 9:30 AM to 3:00 PM IST window: no new calls are issued.")
+    cols = st.columns(len(oc.CALL_INDICES))
+    for col, index in zip(cols, oc.CALL_INDICES):
         r = state.get("scan", {}).get(index)
         err = state.get("scan_err", {}).get(index)
+        res = book.last_research.get(index)
         if err:
-            rows.append({"Index": index, "Status": f"scan error: {err}"})
-            continue
-        if not r:
-            rows.append({"Index": index, "Status": "waiting for first scan (market hours, Kite login needed)"})
-            continue
-        v = r["view"]
-        blocked = book._blocked(index, r["expiry"], now_ist)
-        if book.open_calls(index):
-            note = "call open"
-        elif blocked:
-            note = blocked
-        elif v["direction"] in ("BULLISH", "BEARISH") and v["strength"] in oc.CALL_MIN_STRENGTH:
-            note = f"{'CE' if v['direction'] == 'BULLISH' else 'PE'} call when the direction has held {oc.CALL_CONFIRM_S // 60} min"
+            body, cls, pills = f"scan error: {html.escape(err)}", "dn", ""
+        elif not r:
+            body, cls, pills = "waiting for the first scan (market hours, Kite login needed)", "", ""
         else:
-            note = "no call: build-up not strong enough"
-        rows.append({"Index": index, "Expiry": f"{r['expiry']:%d %b}", "Spot": round(r["spot"], 2),
-                     "View": v["direction"], "Strength": v["strength"],
-                     "Score": None if v["score"] is None else round(v["score"], 2),
-                     "Last scan": f"{r['time']:%H:%M:%S}", "Status": note})
-    st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
+            v, mom = r["view"], r.get("mom") or {}
+            blocked = book._blocked(index, r["expiry"], now_ist)
+            if book.open_calls(index):
+                body = "call open: see below"
+            elif blocked:
+                body = blocked
+            elif res and res["passed"]:
+                body = f"all checks passed: the call is issued once they have held {oc.CALL_CONFIRM_S} s"
+            else:
+                body = "no call yet: " + ((res or {}).get("waiting") or _mom_text(mom))
+            cls = "up" if mom.get("direction") == "BULLISH" else "dn" if mom.get("direction") == "BEARISH" else ""
+            pills = _check_pills(res["checks"]) if res else ""
+            body = f"<b>{index}</b> {r['spot']:,.2f} · {r['expiry']:%d %b} · OI view {v['direction']}<br>{_mom_text(mom)}<br>{html.escape(body)}"
+        if err or not r:
+            body = f"<b>{index}</b><br>{html.escape(body) if not err else body}"
+        col.markdown(f"<div class='oc-box {cls}'><div class='t'>{index} research</div><div class='m'>{body}</div>{pills}</div>",
+                     unsafe_allow_html=True)
 
     open_calls = book.open_calls()
     for sig in open_calls:
         ltp = sig.get("last_ltp") or sig["entry"]
         pnl = (ltp - sig["entry"]) * sig["lot"]
-        tone = "#16a34a" if sig["type"] == "CE" else "#dc2626"
+        cls = "up" if sig["type"] == "CE" else "dn"
         side = "above" if sig["direction"] == "BEARISH" else "below"
+        checks = sig.get("checks") or []
         st.markdown(
-            f"<div style='padding:12px 16px;border-left:4px solid {tone};background:#161c26;border-radius:6px;margin:6px 0'>"
-            f"<b style='color:{tone};font-size:17px'>BUY {sig['type']} {sig['symbol']}</b> "
-            f"&nbsp; <span style='color:#93a0b4'>{sig['index']} · issued {sig['time']} · {sig['zone']} · {sig['strength']} · {sig['basis']}</span><br>"
-            f"<b>Entry</b> {sig['entry']:.2f} &nbsp;|&nbsp; <b>SL</b> {sig['sl_now']:.2f}"
+            f"<div class='oc-box {cls}'><div class='t'>OPEN CALL · {sig['index']} · issued {sig['time']} · {sig['zone']} · expiry {sig['expiry']}</div>"
+            f"<div class='h'>BUY {sig['type']} {sig['symbol']} "
+            f"<span style='color:{'#4ade80' if pnl >= 0 else '#f87171'}'>{pnl:+,.0f} per lot</span></div>"
+            f"<div><b>Entry</b> {sig['entry']:.2f} &nbsp;|&nbsp; <b>SL</b> {sig['sl_now']:.2f}"
             f"{' (moved to cost)' if sig['t1_hit'] else ''} &nbsp;|&nbsp; <b>T1</b> {sig['t1']:.2f} &nbsp;|&nbsp; "
-            f"<b>T2</b> {sig['t2']:.2f} &nbsp;|&nbsp; LTP {ltp:.2f} &nbsp;|&nbsp; "
-            f"<b style='color:{'#16a34a' if pnl >= 0 else '#dc2626'}'>{pnl:+,.0f} per lot</b><br>"
-            f"<span style='color:#93a0b4'>Exit if: premium hits SL or T2 · {sig['index']} goes {side} {sig['spot_invalid']:,.0f} · "
-            f"build-up turns the other way · 3:00 PM. At T1 take part profit and move the stop to cost.</span></div>",
+            f"<b>T2</b> {sig['t2']:.2f} &nbsp;|&nbsp; <b>LTP</b> {ltp:.2f}</div>"
+            f"<div class='m'>Why: {html.escape(sig.get('why') or '')}</div>{_check_pills(checks)}"
+            f"<div class='m'>Exit if: premium hits SL or T2 · {sig['index']} goes {side} {sig['spot_invalid']:,.0f} · "
+            f"momentum or build-up turns the other way · 3:00 PM. At T1 take part profit and move the stop to cost.</div></div>",
             unsafe_allow_html=True)
     if not open_calls:
         st.caption("No open call right now.")
 
-    # ---- history
-    st.markdown("**Option trade history**")
+
+def _smap(sty, fn, cols):
+    return (sty.map if hasattr(sty, "map") else sty.applymap)(fn, subset=cols)
+
+
+def _render_call_history(book, now_ist):
+    st.markdown("### 📒 Call history")
     f1, f2, f3 = st.columns(3)
     idx_f = f1.selectbox("Index", ["All", *oc.CALL_INDICES], key="oc_hist_index")
     type_f = f2.selectbox("Type", ["All", "CE", "PE"], key="oc_hist_type")
@@ -5062,21 +5155,41 @@ def _render_call_book(book, state, now_ist):
         st.dataframe(bd, hide_index=True, width="stretch")
     if len(hist):
         cols = {"date": "Date", "time": "Time", "index": "Index", "type": "Type", "symbol": "Contract", "zone": "Zone",
-                "strength": "Strength", "entry": "Entry", "sl": "SL", "t1": "T1", "t2": "T2", "spot_entry": "Spot at entry",
+                "mom_roc": "Momentum %", "entry": "Entry", "sl": "SL", "t1": "T1", "t2": "T2", "spot_entry": "Spot at entry",
                 "spot_invalid": "Index SL", "status": "Status", "exit_price": "Exit", "exit_time": "Exit time",
                 "pnl_per_lot": "P&L per lot"}
         table = hist[[c for c in cols if c in hist.columns]].rename(columns=cols)
-        st.dataframe(table, hide_index=True, width="stretch", height=min(60 + 36 * len(table), 420))
-        st.download_button("Download history (CSV)", pd.DataFrame(book.signals).to_csv(index=False).encode("utf-8"),
+
+        def pnl_c(v):
+            return "" if not isinstance(v, (int, float)) or pd.isna(v) else \
+                "color:#4ade80;font-weight:700" if v > 0 else "color:#f87171;font-weight:700" if v < 0 else ""
+
+        def type_c(v):
+            return "background-color:#14532d;color:#bbf7d0;font-weight:700" if v == "CE" else \
+                "background-color:#7f1d1d;color:#fecaca;font-weight:700" if v == "PE" else ""
+
+        def status_c(v):
+            v = str(v)
+            return ("background-color:#14532d;color:#bbf7d0" if v.startswith("TARGET") else
+                    "background-color:#7f1d1d;color:#fecaca" if v.startswith(("SL", "INDEX")) else
+                    "background-color:#1e3a5f;color:#bfdbfe" if v.startswith("OPEN") else "background-color:#3b2f0b;color:#fde68a")
+
+        sty = _smap(table.style, type_c, ["Type"])
+        if "P&L per lot" in table.columns:
+            sty = _smap(sty, pnl_c, ["P&L per lot"])
+        sty = _smap(sty, status_c, ["Status"])
+        st.dataframe(sty, hide_index=True, width="stretch", height=min(60 + 36 * len(table), 420))
+        st.download_button("Download call history (CSV)",
+                           pd.DataFrame(book.signals).drop(columns=["checks"], errors="ignore").to_csv(index=False).encode("utf-8"),
                            file_name=f"option_call_history_{now_ist:%Y%m%d}.csv", mime="text/csv", key="oc_hist_dl")
     else:
         st.caption("No calls match this filter.")
-    st.caption("History is saved to option_call_history.json and .csv next to the app, so it survives page reloads. "
-               f"Risk controls: max {oc.MAX_CALLS_PER_INDEX_DAY} calls per index per day, pause after {oc.PAUSE_AFTER_LOSSES} "
-               f"losses in a row, no new calls after {oc.EXPIRY_DAY_LAST_CALL:%H:%M} on expiry day. Stops and targets are checked "
-               "at each refresh, so a fast spike between refreshes can be missed. Paper analysis, not advice.")
+    st.caption(f"Saved to option_call_history.json/.csv next to the app. Risk controls: max {oc.MAX_CALLS_PER_INDEX_DAY} calls per index per "
+               f"day, pause after {oc.PAUSE_AFTER_LOSSES} losses in a row, no new calls after {oc.EXPIRY_DAY_LAST_CALL:%H:%M} on expiry day. "
+               "Stops and targets are checked at each refresh, so a fast spike between refreshes can be missed. Paper analysis, not advice.")
 
 
+# ----------------------------------------------------------------------------------------------- hedge and calendar panels
 _PLAN_COLORS = {"Protection": "#1e3a5f", "Collar": "#4a2c6b", "Debit spread": "#5c4a12", "Credit spread": "#1f5136",
                 "Calendar": "#0f4f55"}
 
@@ -5102,14 +5215,11 @@ def _style_plan(df):
     def adj_c(v):
         return "background-color:#3b2f0b;color:#fcd34d"
 
-    def smap(sty, fn, cols):
-        return (sty.map if hasattr(sty, "map") else sty.applymap)(fn, subset=cols)
-
-    sty = smap(df.style, kind_c, ["Type"])
-    sty = smap(sty, cost_c, ["Cost / lot (₹)"])
-    sty = smap(sty, margin_c, ["Margin"])
-    sty = smap(sty, adj_c, ["When to adjust"])
-    nums = ["Cost / lot (₹)", "Max loss / lot (₹)", "Lots in budget", "Capital at risk (₹)"]
+    sty = _smap(df.style, kind_c, ["Type"])
+    sty = _smap(sty, cost_c, ["Cost / lot (₹)"])
+    sty = _smap(sty, margin_c, ["Margin"])
+    sty = _smap(sty, adj_c, ["When to adjust"])
+    nums = [c for c in ("Cost / lot (₹)", "Max loss / lot (₹)", "Lots in budget", "Capital at risk (₹)") if c in df.columns]
     return sty.format({c: _plan_fmt for c in nums}, na_rep="-")
 
 
@@ -5128,98 +5238,19 @@ def _kite_margin(kite, exchange, legs, lots, lot):
     return ini, fin
 
 
-def _render_hedge_plan(state, kite, index, chain, spot, atm, step, view, expiry, contracts, expiries, now_ist,
-                       exposure, budget, default_lots):
-    """ONE colour-coded table: every hedge structure and calendar spread with strikes, cost, lots in the budget, margin
-    and when to adjust. Plus an exact-margin check from Kite and the P&L if the index moves. Nothing is ordered."""
-    lot = int(chain["lot"].iloc[0])
-    exch = oc.INDEX_CONFIG[index]["exchange"]
-    st.markdown("### Hedging and calendar spread plan")
-    rows, payoffs = hg.build_structures(chain, spot, atm, step, view.get("support"), view.get("resistance"),
-                                        view.get("direction"), exposure, budget)
-    recs, orders_map, cal_scen = [], {}, {}
-    for r in rows:
-        kind = hg.kind_of(r["Structure"])
-        ml = r["Max loss / lot (alone)"]
-        recs.append({"Strategy": r["Structure"], "Type": kind, "Strikes": r["Legs"], "Expiry": f"{expiry:%d %b}",
-                     "Cost / lot (₹)": r["Net premium / lot"],
-                     "Max loss / lot (₹)": "Limited only with exposure" if ml == "unlimited" else ml,
-                     "Lots in budget": r["Lots in capital"], "Capital at risk (₹)": r["Capital at risk"],
-                     "Margin": hg.MARGIN_HINT[kind], "When to adjust": hg.adjustment(r["Structure"], r["_legs"], spot)})
-        orders_map[r["Structure"]] = r["_legs"]
-
-    # calendar spreads at ATM and at the OI walls: one Kite quote call for all far legs
-    later = [e for e in expiries if e > expiry]
-    if later:
-        far = st.selectbox("Calendar spread far expiry", later, format_func=lambda d: d.strftime("%d %b %Y"), key="hg_cal_far")
-        dn, up = hg.wall_strikes(chain, spot, atm, step, view.get("support"), view.get("resistance"))
-        specs, seen = [], set()
-        for ty, k, tag in (("PE", atm, "ATM"), ("CE", atm, "ATM"), ("PE", dn, "support"), ("CE", up, "resistance")):
-            near_row = chain[(chain["type"] == ty) & (chain["strike"] == k)]
-            far_c = contracts[(contracts["expiry"] == far) & (contracts["strike"] == k) & (contracts["instrument_type"] == ty)]
-            if near_row.empty or far_c.empty or (ty, k) in seen:
-                continue
-            seen.add((ty, k))
-            specs.append((ty, float(k), tag, near_row.iloc[0], far_c.iloc[0]["tradingsymbol"]))
-        syms = tuple(sorted(x[4] for x in specs))
-        cache = state.setdefault("cal_cache", {})
-        hit = cache.get(syms)
-        far_prices = {}
-        try:
-            if specs:
-                if not hit or time.time() - hit[0] > 30:
-                    _oc_quote_gap(state)
-                    q = kite.quote([f"{exch}:{x}" for x in syms])
-                    cache[syms] = hit = (time.time(), {x: (q.get(f"{exch}:{x}") or {}).get("last_price") for x in syms})
-                far_prices = hit[1]
-        except Exception as e:
-            st.warning(f"Could not price the calendar spreads: {type(e).__name__}: {str(e)[:150]}")
-        for ty, k, tag, near_row, far_sym in specs:
-            near_p, far_p = float(near_row["ltp"] or 0), far_prices.get(far_sym)
-            cal = hg.calendar_spread(ty, k, near_p, far_p, spot, hg.years_to(expiry, now_ist), hg.years_to(far, now_ist), lot, budget)
-            if not cal:
-                continue
-            name = f"Calendar {ty} ({tag})"
-            recs.append({"Strategy": name, "Type": "Calendar",
-                         "Strikes": f"SELL {k:,.0f} {ty} {expiry:%d %b} + BUY {k:,.0f} {ty} {far:%d %b}",
-                         "Expiry": f"{expiry:%d %b} / {far:%d %b}", "Cost / lot (₹)": cal["debit_per_lot"],
-                         "Max loss / lot (₹)": cal["max_loss_per_lot"], "Lots in budget": cal["lots"],
-                         "Capital at risk (₹)": cal["lots"] * cal["max_loss_per_lot"], "Margin": hg.MARGIN_HINT["Calendar"],
-                         "When to adjust": hg.adjustment("Calendar", [{"strike": k}], spot, k)})
-            orders_map[name] = [{"action": "SELL", "symbol": near_row["symbol"], "premium": near_p},
-                                {"action": "BUY", "symbol": far_sym, "premium": far_p}]
-            cal_scen[name] = cal["scenarios"]
-    else:
-        st.caption("No later expiry is listed for this index, so calendar spreads are not shown.")
-
-    if not recs:
-        st.info("Not enough option prices in the window to build the plan.")
-        return
-    df = pd.DataFrame(recs)
-    st.dataframe(_style_plan(df), hide_index=True, width="stretch", height=min(60 + 38 * len(df), 560))
-    st.caption("Colours: blue = protection, purple = collar, amber = debit spread, green = credit spread, teal = calendar. "
-               "Cost: red = you pay, green = you receive. Lots in budget = how many lots fit inside your hedge budget by the "
-               "worst-case loss. The amber column says when to adjust, with index levels. Rules of thumb, paper analysis, not advice.")
-
-    with st.expander("P&L at expiry if the index moves (per lot)", expanded=False):
-        sc = hg.scenario_table(payoffs, spot, exposure, lot)
-        extra = pd.DataFrame([{"Structure": n, **v} for n, v in cal_scen.items()])
-        st.dataframe(pd.concat([sc, extra], ignore_index=True) if len(extra) else sc, hide_index=True, width="stretch")
-        st.caption("Hedge rows include 1 lot of your exposure. Calendar rows are a Black-Scholes estimate at the near expiry "
-                   "(a calendar spread is a range / time-decay trade, not crash protection).")
-
-    # exact margin from Kite
+def _render_margin(state, kite, exch, orders_map, lot, default_lots, key, now_ist):
+    """Exact margin from Kite for one chosen strategy (a button: Kite is asked only when pressed)."""
     st.markdown("**Exact margin from Kite (hedging lowers it)**")
     m1, m2, m3 = st.columns([2, 1, 1])
-    pick = m1.selectbox("Strategy", list(orders_map), key="hg_mg_pick")
-    lots_m = m2.number_input("Lots", min_value=1, max_value=500, value=max(1, int(default_lots or 1)), key="hg_mg_lots")
-    if m3.button("Get margin from Kite", key="hg_mg_btn"):
+    pick = m1.selectbox("Strategy", list(orders_map), key=f"{key}_mg_pick")
+    lots_m = m2.number_input("Lots", min_value=1, max_value=500, value=max(1, int(default_lots or 1)), key=f"{key}_mg_lots")
+    if m3.button("Get margin from Kite", key=f"{key}_mg_btn"):
         try:
             ini, fin = _kite_margin(kite, exch, orders_map[pick], lots_m, lot)
-            state["hg_margin"] = {"name": pick, "lots": lots_m, "ini": ini, "fin": fin, "time": now_ist}
+            state[f"{key}_margin"] = {"name": pick, "lots": lots_m, "ini": ini, "fin": fin, "time": now_ist}
         except Exception as e:
-            state["hg_margin"] = {"error": f"{type(e).__name__}: {str(e)[:200]}"}
-    mg = state.get("hg_margin")
+            state[f"{key}_margin"] = {"error": f"{type(e).__name__}: {str(e)[:200]}"}
+    mg = state.get(f"{key}_margin")
     if mg and "error" in mg:
         st.warning(f"Could not get the margin from Kite: {mg['error']}")
     elif mg:
@@ -5231,9 +5262,40 @@ def _render_hedge_plan(state, kite, index, chain, spot, atm, step, view, expiry,
                "The button asks Kite for the exact figure.")
 
 
+def _render_hedge_plan(state, kite, index, chain, spot, atm, step, view, expiry, now_ist, exposure, budget, default_lots):
+    """ONE colour-coded table of the hedge structures with strikes, expiry, cost, lots in the budget, margin and when to adjust."""
+    lot = int(chain["lot"].iloc[0])
+    exch = oc.INDEX_CONFIG[index]["exchange"]
+    st.markdown("**All hedge structures**")
+    rows, payoffs = hg.build_structures(chain, spot, atm, step, view.get("support"), view.get("resistance"),
+                                        view.get("direction"), exposure, budget)
+    recs, orders_map = [], {}
+    for r in rows:
+        kind = hg.kind_of(r["Structure"])
+        ml = r["Max loss / lot (alone)"]
+        recs.append({"Strategy": r["Structure"], "Type": kind, "Strikes": r["Legs"], "Expiry": f"{expiry:%d %b}",
+                     "Cost / lot (₹)": r["Net premium / lot"],
+                     "Max loss / lot (₹)": "Limited only with exposure" if ml == "unlimited" else ml,
+                     "Lots in budget": r["Lots in capital"], "Capital at risk (₹)": r["Capital at risk"],
+                     "Margin": hg.MARGIN_HINT[kind], "When to adjust": hg.adjustment(r["Structure"], r["_legs"], spot)})
+        orders_map[r["Structure"]] = r["_legs"]
+    if not recs:
+        st.info("Not enough option prices in the window to build the plan.")
+        return
+    df = pd.DataFrame(recs)
+    st.dataframe(_style_plan(df), hide_index=True, width="stretch", height=min(60 + 38 * len(df), 520))
+    st.caption("Colours: blue = protection, purple = collar, amber = debit spread, green = credit spread. "
+               "Cost: red = you pay, green = you receive. Lots in budget = how many lots fit inside your hedge budget by the "
+               "worst-case loss. The amber column says when to adjust, with index levels. Rules of thumb, paper analysis, not advice.")
+    with st.expander("P&L at expiry if the index moves (per lot)", expanded=False):
+        st.dataframe(hg.scenario_table(payoffs, spot, exposure, lot), hide_index=True, width="stretch")
+        st.caption("Hedge rows include 1 lot of your exposure.")
+    _render_margin(state, kite, exch, orders_map, lot, default_lots, "hg", now_ist)
+
+
 def _render_hedge(state, kite, index, chain, spot, atm, step, view, expiry, contracts, expiries, now_ist):
     """Simple hedge card: your exposure and your budget in, ONE recommendation out. Nothing is ordered."""
-    st.markdown("### Hedge your index exposure")
+    st.markdown("### 🛡️ Hedge your index exposure")
     lot = int(chain["lot"].iloc[0])
     notional = spot * lot
     c1, c2, c3 = st.columns(3)
@@ -5272,46 +5334,139 @@ def _render_hedge(state, kite, index, chain, spot, atm, step, view, expiry, cont
         cheaper = ""
         if rec["alt"]:
             a = rec["alt"]
-            cheaper = (f"<br><span style='color:#93a0b4'>Cheaper option: {a['name']} ({a['legs']}), cost ₹{a['cost']:,.0f}, "
-                       f"worst case ₹{a['worst']:,.0f} for {lots} lot(s).</span>")
+            cheaper = (f"<div class='m'>Cheaper option: {a['name']} ({a['legs']}), cost ₹{a['cost']:,.0f}, "
+                       f"worst case ₹{a['worst']:,.0f} for {lots} lot(s).</div>")
+        roll_by = hg.calendar_exit_by(expiry, now_ist.date())
         st.markdown(
-            f"<div style='padding:14px 18px;border-left:4px solid #338ced;background:#161c26;border-radius:6px;margin:6px 0'>"
-            f"<div style='color:#93a0b4;font-size:13px'>RECOMMENDATION (expiry {expiry:%d %b})</div>"
-            f"<div style='font-size:20px;font-weight:700;margin:2px 0 8px'>{rec['name']} x {lots} lot(s)</div>"
-            f"<b>Trade:</b> {rec['legs']}, {lots} lot(s) = {lots * lot} units<br>"
-            f"<b>Cost:</b> ₹{rec['cost']:,.0f} ({rec['cost_pct']:.2f}% of your exposure)"
-            f"{' (you receive money)' if rec['cost'] < 0 else ''}<br>"
-            f"<b>Worst case with the hedge:</b> about ₹{rec['worst_hedged']:,.0f} loss, even if {index} moves 10% against you "
-            f"(without the hedge: ₹{rec['worst_unhedged']:,.0f})<br>"
-            f"<span style='color:#93a0b4'>{why}</span>{cheaper}</div>", unsafe_allow_html=True)
+            f"<div class='oc-box blue'><div class='t'>RECOMMENDATION · expiry {expiry:%d %b} · roll or exit by {roll_by:%a %d %b}</div>"
+            f"<div class='h'>{rec['name']} x {lots} lot(s)</div>"
+            f"<div><b>Trade:</b> {rec['legs']}, {lots} lot(s) = {lots * lot} units</div>"
+            f"<div><b>Cost:</b> ₹{rec['cost']:,.0f} ({rec['cost_pct']:.2f}% of your exposure)"
+            f"{' (you receive money)' if rec['cost'] < 0 else ''}</div>"
+            f"<div><b>Worst case with the hedge:</b> about ₹{rec['worst_hedged']:,.0f} loss, even if {index} moves 10% against you "
+            f"(without the hedge: ₹{rec['worst_unhedged']:,.0f})</div>"
+            f"<div class='m'>{why}</div>{cheaper}</div>", unsafe_allow_html=True)
         st.markdown("**Your P&L at expiry if the index moves**")
         st.dataframe(rec["scenarios"].rename_axis("Index move"), width="stretch")
         if days_left <= 1:
             st.warning(f"This expiry is {'today' if days_left <= 0 else 'tomorrow'}: the hedge ends very soon. For longer "
                        "protection choose a later expiry in the Expiry box above.")
         st.caption("Recommendation rule: size = exposure / lot value; among hedges that fit the budget, the one with the smallest "
-                   "worst case (index +/-10%). Sold options (collar) need margin, not calculated here. Prices are LTP; real fills are "
+                   "worst case (index +/-10%). Sold options (collar) need margin. Prices are LTP; real fills are "
                    "a little worse. Paper analysis, not advice.")
-    _render_hedge_plan(state, kite, index, chain, spot, atm, step, view, expiry, contracts, expiries, now_ist,
+    _render_hedge_plan(state, kite, index, chain, spot, atm, step, view, expiry, now_ist,
                        exposure, budget, rec.get("hedge_lots") if rec.get("status") == "ok" else 1)
 
 
+def _render_calendar(state, kite, index, chain, spot, atm, step, view, expiry, contracts, expiries, now_ist):
+    """Calendar spread panel: ONE recommended trade with both expiries and the date to cut it, plus the full table."""
+    st.markdown("### 📅 Calendar spread")
+    lot = int(chain["lot"].iloc[0])
+    exch = oc.INDEX_CONFIG[index]["exchange"]
+    budget = st.number_input("Calendar budget (₹): the most you will spend", min_value=1_000, max_value=10_000_000,
+                             value=100_000, step=10_000, key="cal_budget")
+    later = [e for e in expiries if e > expiry][:2]
+    if not later:
+        st.info("No later expiry is listed for this index, so a calendar spread cannot be built.")
+        return
+    dn, up = hg.wall_strikes(chain, spot, atm, step, view.get("support"), view.get("resistance"))
+    specs, seen = [], set()
+    for far in later:
+        for ty, k, tag in (("PE", atm, "ATM"), ("CE", atm, "ATM"), ("PE", dn, "support"), ("CE", up, "resistance")):
+            near_row = chain[(chain["type"] == ty) & (chain["strike"] == k)]
+            far_c = contracts[(contracts["expiry"] == far) & (contracts["strike"] == k) & (contracts["instrument_type"] == ty)]
+            if near_row.empty or far_c.empty or (far, ty, k) in seen:
+                continue
+            seen.add((far, ty, k))
+            specs.append((far, ty, float(k), tag, near_row.iloc[0], far_c.iloc[0]["tradingsymbol"]))
+    syms = tuple(sorted({x[5] for x in specs}))
+    cache = state.setdefault("cal_cache", {})
+    hit = cache.get(syms)
+    far_prices = {}
+    try:
+        if specs:      # ONE Kite quote call for every far leg
+            if not hit or time.time() - hit[0] > 30:
+                _oc_quote_gap(state)
+                q = kite.quote([f"{exch}:{x}" for x in syms])
+                cache[syms] = hit = (time.time(), {x: (q.get(f"{exch}:{x}") or {}).get("last_price") for x in syms})
+            far_prices = hit[1]
+    except Exception as e:
+        st.warning(f"Could not price the calendar spreads: {type(e).__name__}: {str(e)[:150]}")
+        return
+    cands, recs, orders_map = [], [], {}
+    for far, ty, k, tag, near_row, far_sym in specs:
+        near_p, far_p = float(near_row["ltp"] or 0), far_prices.get(far_sym)
+        cal = hg.calendar_spread(ty, k, near_p, far_p, spot, hg.years_to(expiry, now_ist), hg.years_to(far, now_ist), lot, budget)
+        if not cal:
+            continue
+        name = f"Calendar {ty} {k:,.0f} ({tag}) {expiry:%d %b}/{far:%d %b}"
+        exit_by = hg.calendar_exit_by(expiry, now_ist.date())
+        cands.append({"name": name, "type": ty, "strike": k, "tag": tag, "near_expiry": expiry, "far_expiry": far, "cal": cal,
+                      "exit_by": exit_by, "near_sym": near_row["symbol"], "far_sym": far_sym, "near_p": near_p, "far_p": far_p})
+        recs.append({"Strategy": name, "Type": "Calendar",
+                     "Strikes": f"SELL {k:,.0f} {ty} {expiry:%d %b} + BUY {k:,.0f} {ty} {far:%d %b}",
+                     "Expiry": f"{expiry:%d %b} / {far:%d %b}", "Cost / lot (₹)": cal["debit_per_lot"],
+                     "Max loss / lot (₹)": cal["max_loss_per_lot"], "Lots in budget": cal["lots"],
+                     "Capital at risk (₹)": cal["lots"] * cal["max_loss_per_lot"], "Exit by": f"{exit_by:%a %d %b}",
+                     "Margin": hg.MARGIN_HINT["Calendar"],
+                     "When to adjust": hg.adjustment("Calendar", [{"strike": k}], spot, k)})
+        orders_map[name] = [{"action": "SELL", "symbol": near_row["symbol"], "premium": near_p},
+                            {"action": "BUY", "symbol": far_sym, "premium": far_p}]
+    if not cands:
+        st.info("Could not price any calendar spread right now (far-expiry quotes missing).")
+        return
+    rec = hg.recommend_calendar([c for c in cands if c["tag"] == "ATM"], budget)   # a calendar is a pin / range trade: recommend ATM only
+    if rec["status"] == "over_budget":
+        st.warning(f"Even the cheapest calendar spread risks about ₹{rec['cheapest']:,.0f} per lot, above your budget of ₹{budget:,.0f}.")
+    elif rec["status"] == "ok":
+        b = rec["best"]
+        cal = b["cal"]
+        sc = cal["scenarios"]
+        m = lambda v: f"{'−' if v < 0 else ''}₹{abs(v):,.0f}"
+        days_near = (b["near_expiry"] - now_ist.date()).days
+        k = b["strike"]
+        note = ""
+        if view.get("direction") in ("BULLISH", "BEARISH"):
+            note = (f"<div class='m'>Note: the OI view is {view['direction']}. A calendar earns when the index stays near the strike, "
+                    "so it suits range days better than strong trend days.</div>")
+        st.markdown(
+            f"<div class='oc-box teal'><div class='t'>RECOMMENDED CALENDAR · near expiry {b['near_expiry']:%d %b} · far expiry {b['far_expiry']:%d %b}</div>"
+            f"<div class='h'>SELL {k:,.0f} {b['type']} {b['near_expiry']:%d %b} &nbsp;+&nbsp; BUY {k:,.0f} {b['type']} {b['far_expiry']:%d %b}</div>"
+            f"<div><b>Debit:</b> ₹{cal['debit_per_lot']:,.0f} per lot (this is also the most you can lose) · "
+            f"<b>Lots in budget:</b> {cal['lots']}</div>"
+            f"<div><b>Estimated P&L at the near expiry:</b> index flat {m(sc['0%'])} · -1% / +1%: {m(sc['-1%'])} / {m(sc['+1%'])} · "
+            f"-3% / +3%: {m(sc['-3%'])} / {m(sc['+3%'])}</div>"
+            f"<div style='margin-top:6px'><b>Cut the trade:</b> by <b>{b['exit_by']:%A %d %b}</b> "
+            f"(near expiry is in {days_near} day{'s' if days_near != 1 else ''}), "
+            f"or earlier if {index} closes outside <b>{k * 0.99:,.0f} to {k * 1.01:,.0f}</b>.</div>"
+            f"<div class='m'>Why this one: best estimated reward per rupee at risk among the ATM calendars tested (puts and calls, two far expiries). "
+            f"Black-Scholes estimate, real P&L will differ.</div>{note}</div>", unsafe_allow_html=True)
+    df = pd.DataFrame(recs)
+    st.dataframe(_style_plan(df), hide_index=True, width="stretch", height=min(60 + 38 * len(df), 520))
+    st.caption("All calendar spreads tested (ATM and the OI walls, two far expiries; only ATM ones are recommended). Cost: red = you pay. "
+               "Exit by = the weekday before the near expiry (exchange holidays not considered). Paper analysis, not advice.")
+    with st.expander("Estimated P&L at the near expiry if the index moves (per lot)", expanded=False):
+        st.dataframe(pd.DataFrame([{"Structure": c["name"], **c["cal"]["scenarios"]} for c in cands]), hide_index=True, width="stretch")
+    best_lots = rec["best"]["cal"]["lots"] if rec["status"] == "ok" else 1
+    _render_margin(state, kite, exch, orders_map, lot, best_lots, "cal", now_ist)
+
+
+# ----------------------------------------------------------------------------------------------- the tab
 def render_option_chain_tab(kite_mgr):
-    st.subheader("Index option chain: NIFTY, SENSEX and BANKNIFTY")
+    st.markdown(OC_CSS, unsafe_allow_html=True)
     if not (kite_mgr.is_authenticated and kite_mgr.kite is not None):
         st.info("Log in to Kite Connect in the sidebar. The option chain uses live Kite quotes and open interest.")
         return
     state = _oc_state()
     state.setdefault("book", oc.SignalBook(OC_SIGNAL_FILE))
     _oc_run_calls(kite_mgr, state, state["book"], now_indian())      # NIFTY and SENSEX, whichever index is displayed
-    c1, c2, c3, c4 = st.columns([1, 1, 1, 1])
+    c1, c2, c3 = st.columns([1, 1, 1.4])
     index = c1.selectbox("Index", list(oc.INDEX_CONFIG), key="oc_index")
-    n_show = c3.slider("Strikes each side", 3, 12, 8, key="oc_n")
-    basis = c4.radio("Build-up basis", ["Intraday", "Vs previous day"], horizontal=True, key="oc_basis",
-                     help="Intraday compares with a snapshot taken 10+ minutes ago (builds up after the page has been open "
-                          "for 10 minutes). Previous day compares with yesterday's closing open interest.")
+    basis = c3.radio("Build-up basis", ["Intraday", "Vs previous day"], horizontal=True, key="oc_basis",
+                     help="Intraday compares with a snapshot taken 10+ minutes ago. Previous day compares with yesterday's closing OI.")
     kite = kite_mgr.kite
     cfg = oc.INDEX_CONFIG[index]
+    n_show, n_prev = 5, 6
     try:
         if index not in state["contracts"]:
             with st.spinner(f"Loading {index} contracts from Kite..."):
@@ -5327,17 +5482,16 @@ def render_option_chain_tab(kite_mgr):
         expiry = c2.selectbox("Expiry", expiries, format_func=lambda d: d.strftime("%d %b %Y"), key="oc_expiry")
 
         # ONE quote call per refresh: the index plus the whole window (Kite limit is about 1 quote call per second)
-        wide_n = max(n_show, 12)
+        wide_n = 12
         win_key = (index, expiry, wide_n)
         saved = state["window"].get(win_key)
         spot_q = None
         if saved:
-            syms = saved["df"]["tradingsymbol"].tolist()
             _oc_quote_gap(state)
-            quotes = oc.fetch_quotes(kite, cfg["exchange"], syms, [cfg["spot_key"]])
+            quotes = oc.fetch_quotes(kite, cfg["exchange"], saved["df"]["tradingsymbol"].tolist(), [cfg["spot_key"]])
             spot_q = oc.parse_spot(quotes, index)
         if not saved or not spot_q or not spot_q["ltp"] or abs(spot_q["ltp"] - saved["center"]) > 3 * cfg["step"]:
-            _oc_quote_gap(state)  # respect the quote limit before the next call
+            _oc_quote_gap(state)
             spot_q = oc.fetch_spot(kite, index)
             if not spot_q["ltp"]:
                 st.warning("Kite returned no index price.")
@@ -5347,10 +5501,10 @@ def render_option_chain_tab(kite_mgr):
             state["window"][win_key] = saved
             _oc_quote_gap(state)
             quotes = oc.fetch_quotes(kite, cfg["exchange"], wdf["tradingsymbol"].tolist(), [cfg["spot_key"]])
+            spot_q = oc.parse_spot(quotes, index)
         spot, atm, wdf = spot_q["ltp"], saved["atm"], saved["df"]
         all_strikes = sorted(contracts[contracts["expiry"] == expiry]["strike"].unique())
-        # previous-day OI only for the displayed strikes (about 3 historical calls per second, cached for the day)
-        near = wdf[(wdf["strike"] >= atm - n_show * cfg["step"]) & (wdf["strike"] <= atm + n_show * cfg["step"])]
+        near = wdf[(wdf["strike"] >= atm - n_prev * cfg["step"]) & (wdf["strike"] <= atm + n_prev * cfg["step"])]
         toks = [int(t) for t in near["instrument_token"]]
         missing = [t for t in toks if (now_indian().date(), t) not in state["prev_oi"]]
         if missing:
@@ -5365,100 +5519,102 @@ def render_option_chain_tab(kite_mgr):
         st.warning("Kite returned no option quotes (market closed or contracts not yet listed).")
         return
 
-    shown = chain_all[(chain_all["strike"] >= atm - n_show * cfg["step"]) & (chain_all["strike"] <= atm + n_show * cfg["step"])]
     view = oc.analyze(chain_all, spot, spot_q["change_pct"], atm, cfg["step"])
     book = state["book"]
     now_ist = now_indian()
     have_int = view["intraday_score"] is not None
     intraday = (basis == "Intraday") and have_int
     bcol = "i_buildup" if intraday else "buildup"
+    mom = (state.get("scan", {}).get(index) or {}).get("mom")
+    shown = chain_all[(chain_all["strike"] >= atm - n_show * cfg["step"]) & (chain_all["strike"] <= atm + n_show * cfg["step"])]
+
+    # ---- banner and cards
+    cls = {"BULLISH": "oc-bull", "BEARISH": "oc-bear"}.get(view["direction"], "oc-flat")
+    arrow = {"BULLISH": "▲ ", "BEARISH": "▼ "}.get(view["direction"], "◆ ")
+    score_txt = "n/a" if view["score"] is None else f"{view['score']:+.2f}"
+    st.markdown(
+        f"<div class='oc-banner {cls}'><div><div class='oc-dir'>{arrow}{view['direction']}</div>"
+        f"<div class='oc-sub'>OI strength: <b>{view['strength']}</b> · basis: {view['basis']} · score {score_txt}</div></div>"
+        f"<div class='oc-sub' style='text-align:right'>{html.escape(_mom_text(mom))}<br>"
+        f"{index} · expiry {expiry:%d %b %Y} · lot {int(shown['lot'].iloc[0])}</div></div>", unsafe_allow_html=True)
+    chg = spot_q["change_pct"]
+    fmt = lambda v: "n/a" if v is None else f"{v:,.0f}"
+    cards = [
+        _card(index, f"{spot:,.2f}", "n/a" if chg is None else f"{chg:+.2f}% today", "c-blue"),
+        _card("ATM strike", f"{atm:,.0f}", f"step {cfg['step']}", "c-purple"),
+        _card("Support", fmt(view["support"]), "highest PE OI", "c-green"),
+        _card("Resistance", fmt(view["resistance"]), "highest CE OI", "c-red"),
+        _card("PCR (OI)", "n/a" if view["pcr"] is None else f"{view['pcr']:.2f}", ">1 put heavy, <1 call heavy", "c-amber"),
+        _card("Max pain", fmt(view["max_pain"]), "expiry magnet", "c-teal"),
+    ]
+    st.markdown(f"<div class='oc-cards'>{''.join(cards)}</div>", unsafe_allow_html=True)
     if basis == "Intraday" and not have_int:
         st.caption("Intraday build-up needs about 10 minutes of snapshots. Showing the previous-day basis until then.")
-    score_txt = "n/a" if view["score"] is None else f"{view['score']:+.2f}"
-    sup_txt = "n/a" if view["support"] is None else f"{view['support']:,.0f}"
-    res_txt = "n/a" if view["resistance"] is None else f"{view['resistance']:,.0f}"
 
-    # ---- headline
-    dcol = {"BULLISH": "#16a34a", "BEARISH": "#dc2626"}.get(view["direction"], "#8b98ab")
-    h = st.columns(6)
-    h[0].metric(index, f"{spot:,.2f}", None if spot_q["change_pct"] is None else f"{spot_q['change_pct']:+.2f}%")
-    h[1].metric("ATM strike", f"{atm:,.0f}")
-    h[2].metric("PCR (OI)", "n/a" if view["pcr"] is None else f"{view['pcr']:.2f}")
-    h[3].metric("Max pain", "n/a" if view["max_pain"] is None else f"{view['max_pain']:,.0f}")
-    h[4].metric("Support (max PE OI)", "n/a" if view["support"] is None else f"{view['support']:,.0f}")
-    h[5].metric("Resistance (max CE OI)", "n/a" if view["resistance"] is None else f"{view['resistance']:,.0f}")
-    st.markdown(f"<div style='padding:10px 14px;border-left:4px solid {dcol};background:#161c26;border-radius:6px;margin:6px 0 12px'>"
-                f"<b style='color:{dcol};font-size:18px'>{view['direction']}</b> &nbsp; strength: <b>{view['strength']}</b> "
-                f"&nbsp;|&nbsp; basis: {view['basis']} &nbsp;|&nbsp; OI score {score_txt}"
-                f" (ATM ±{oc.BIAS_STRIKES} strikes)</div>", unsafe_allow_html=True)
+    # ---- compact chain
+    st.markdown(_chain_html(shown, atm, spot, bcol), unsafe_allow_html=True)
+    st.caption("Green side = calls, red side = puts, brighter = in the money. Build-up: Long Build-up and Short Covering are "
+               "buying pressure on that option, Short Build-up and Long Unwinding are selling pressure. "
+               f"Updated {now_ist:%H:%M:%S} IST.")
 
-    # ---- ideas
-    st.markdown("**Ideas from the build-up (analysis only, nothing is ordered)**")
-    if view["ideas"]:
-        ideas = pd.DataFrame(view["ideas"])
-        ideas["Premium"] = ideas["Premium"].astype(float).round(2)
-        ideas["Premium per lot"] = ideas["Premium per lot"].astype(float).round(0)
-        ideas["Strike"] = ideas["Strike"].astype(float).round(0)
-        st.dataframe(ideas, hide_index=True, width="stretch")
-    else:
-        st.info(f"No directional edge in the open-interest build-up right now. Range: {sup_txt} to {res_txt}.")
-    st.caption("BUY ideas risk the premium paid. SHORT ideas are option writing: they need margin and can lose far more than "
-               "the premium collected. The paper engine trades cash stocks only; index options are shown for analysis.")
+    # ---- momentum calls
+    _render_calls(book, state, now_ist)
 
-    # ---- timed trade calls with history
-    _render_call_book(book, state, now_ist)
+    # ---- hedge and calendar: shown only after a click
+    st.markdown("---")
+    b1, b2, b3 = st.columns([1, 1, 4])
+    panel = state.get("panel")
+    if b1.button("🛡️ Hedge", key="oc_btn_hedge", type="primary" if panel == "hedge" else "secondary", width="stretch"):
+        state["panel"] = panel = None if panel == "hedge" else "hedge"
+    if b2.button("📅 Calendar", key="oc_btn_cal", type="primary" if panel == "calendar" else "secondary", width="stretch"):
+        state["panel"] = panel = None if panel == "calendar" else "calendar"
+    b3.caption("Click a button to open it, click again to close. Nothing is ordered; Kite is asked for prices only while a panel is open.")
+    if panel in ("hedge", "calendar"):
+        try:
+            (_render_hedge if panel == "hedge" else _render_calendar)(state, kite, index, chain_all, spot, atm, cfg["step"], view,
+                                                                      expiry, contracts, expiries, now_ist)
+        except Exception as e:
+            st.warning(f"This panel could not be built: {type(e).__name__}: {str(e)[:150]}")
 
-    # ---- build-up summary and chart
-    left, right = st.columns([1, 1])
-    with left:
-        st.markdown("**Build-up count (displayed strikes)**")
-        summ = (shown.assign(Build=shown[bcol]).groupby(["type", "Build"]).size().unstack(0).fillna(0).astype(int)
-                .reindex(["Long Build-up", "Short Build-up", "Short Covering", "Long Unwinding", "No clear build", "n/a"]).dropna(how="all").fillna(0).astype(int))
-        st.dataframe(summ.rename_axis(None).rename(columns={"CE": "Calls (CE)", "PE": "Puts (PE)"}), width="stretch")
-        st.caption("CE long build-up and PE short build-up lean bullish. CE short build-up and PE long build-up lean bearish.")
-    with right:
-        ce = shown[shown["type"] == "CE"].set_index("strike")["oi"].fillna(0)
-        pe = shown[shown["type"] == "PE"].set_index("strike")["oi"].fillna(0)
-        fig = go.Figure([go.Bar(x=pe.index, y=pe.values, name="PE OI", marker_color="#16a34a"),
-                         go.Bar(x=ce.index, y=ce.values, name="CE OI", marker_color="#dc2626")])
-        fig.add_vline(x=spot, line_color="#338ced", line_dash="dash")
+    # ---- history
+    st.markdown("---")
+    _render_call_history(book, now_ist)
+
+    # ---- everything else
+    with st.expander("More: full chain, open interest and build-up counts"):
+        full = chain_all[(chain_all["strike"] >= atm - n_prev * cfg["step"]) & (chain_all["strike"] <= atm + n_prev * cfg["step"])]
+        wide = oc.wide_view(full)
+        pick = {"CE LTP": "CE ltp", "CE OI": "CE oi", "CE OI chg": "CE oi_chg", "CE Build-up": f"CE {bcol}",
+                "Strike": "Strike", "PE Build-up": f"PE {bcol}", "PE OI chg": "PE oi_chg", "PE OI": "PE oi", "PE LTP": "PE ltp"}
+        if intraday:
+            wide["CE oi_chg"] = full[full["type"] == "CE"].set_index("strike")["i_oi_chg"].reindex(wide["Strike"]).values
+            wide["PE oi_chg"] = full[full["type"] == "PE"].set_index("strike")["i_oi_chg"].reindex(wide["Strike"]).values
+        table = pd.DataFrame({k: wide[v] for k, v in pick.items()})
+        for col in ("CE OI", "PE OI", "CE OI chg", "PE OI chg"):
+            table[col] = pd.to_numeric(table[col], errors="coerce").round(0)
+
+        def paint(row):
+            styles = [""] * len(row)
+            for i, name in enumerate(table.columns):
+                if "Build-up" in name and row[name] in _BUILD_TONE:
+                    styles[i] = f"color:{_BUILD_TONE[row[name]]};font-weight:600"
+                if name == "Strike":
+                    styles[i] = "font-weight:700;background:#1d2a3d" + (";color:#60a5fa" if row[name] == atm else "")
+            return styles
+        st.dataframe(table.style.apply(paint, axis=1).format(
+            {c: "{:,.0f}" for c in ("CE OI", "PE OI", "CE OI chg", "PE OI chg", "Strike")} | {"CE LTP": "{:.2f}", "PE LTP": "{:.2f}"},
+            na_rep="-"), hide_index=True, width="stretch", height=min(60 + 36 * len(table), 560))
+        ce = full[full["type"] == "CE"].set_index("strike")["oi"].fillna(0)
+        pe = full[full["type"] == "PE"].set_index("strike")["oi"].fillna(0)
+        fig = go.Figure([go.Bar(x=pe.index, y=pe.values, name="PE OI", marker_color="#22c55e"),
+                         go.Bar(x=ce.index, y=ce.values, name="CE OI", marker_color="#ef4444")])
         fig.update_layout(barmode="group", height=260, margin=dict(l=40, r=10, t=10, b=30), paper_bgcolor="#10141b",
                           plot_bgcolor="#10141b", font=dict(color="#93a0b4", size=11),
                           legend=dict(orientation="h", y=1.12), yaxis=dict(gridcolor="#222a36"), xaxis=dict(type="category"))
         st.plotly_chart(fig, theme=None, config={"displayModeBar": False}, key=f"oc_chart_{index}")
+        st.caption(f"OI chg is {'since the earlier snapshot' if intraday else 'vs previous close'}. "
+                   "BUY ideas risk the premium paid; this app does not place orders.")
 
-    # ---- the chain
-    st.markdown("**Option chain**")
-    wide = oc.wide_view(shown)
-    pick = {"CE LTP": "CE ltp", "CE OI": "CE oi", "CE OI chg": "CE oi_chg",
-            "CE Build-up": f"CE {bcol}", "CE Zone": "CE moneyness", "Strike": "Strike",
-            "PE Zone": "PE moneyness", "PE Build-up": f"PE {bcol}", "PE OI chg": "PE oi_chg", "PE OI": "PE oi", "PE LTP": "PE ltp"}
-    if intraday:
-        wide["CE oi_chg"] = shown[shown["type"] == "CE"].set_index("strike")["i_oi_chg"].reindex(wide["Strike"]).values
-        wide["PE oi_chg"] = shown[shown["type"] == "PE"].set_index("strike")["i_oi_chg"].reindex(wide["Strike"]).values
-    table = pd.DataFrame({k: wide[v] for k, v in pick.items()})
-    for col in ("CE OI", "PE OI", "CE OI chg", "PE OI chg"):
-        table[col] = pd.to_numeric(table[col], errors="coerce").round(0)
-
-    def paint(row):
-        styles = [""] * len(row)
-        for i, name in enumerate(table.columns):
-            if "Build-up" in name and row[name] in _BUILD_TONE:
-                styles[i] = f"color:{_BUILD_TONE[row[name]]};font-weight:600"
-            if name == "Strike":
-                styles[i] = "font-weight:700;background:#1d2a3d" + (";color:#338ced" if row[name] == atm else "")
-        return styles
-    st.dataframe(table.style.apply(paint, axis=1).format(
-        {c: "{:,.0f}" for c in ("CE OI", "PE OI", "CE OI chg", "PE OI chg", "Strike")} | {"CE LTP": "{:.2f}", "PE LTP": "{:.2f}"},
-        na_rep="-"), hide_index=True, width="stretch", height=min(60 + 36 * len(table), 640))
-    st.caption(f"Expiry {expiry:%d %b %Y} · lot size {int(shown['lot'].iloc[0])} · "
-               f"Zone: ATM, ITM-n or OTM-n = n strikes from the money · OI chg is {'since the earlier snapshot' if intraday else 'vs previous close'} · "
-               f"updated {now_indian():%H:%M:%S} IST")
-
-    try:
-        _render_hedge(state, kite, index, chain_all, spot, atm, cfg["step"], view, expiry, contracts, expiries, now_ist)
-    except Exception as e:
-        st.warning(f"Hedge section could not be built: {type(e).__name__}: {str(e)[:150]}")
 
 
 def initialize_application():
@@ -5644,7 +5800,6 @@ if __name__ == "__main__":
             "📋 Trade History",
             "🔍 Backtest Gate",
             "📉 RSI Extreme",
-            "📊 Kite Live Charts",
         ])
     
         # Tab 1: Dashboard
@@ -6222,115 +6377,6 @@ if __name__ == "__main__":
         except Exception as _tab_e:
             with tabs[6]:
                 st.error(f"Error rendering 'RSI Extreme' tab: {_tab_e}")
-                st.code(traceback.format_exc())
-        try:
-            with tabs[7]:
-                st.subheader("📈 Kite Connect Live Charts")
-            
-                _kite_ready = True
-                if not KITECONNECT_AVAILABLE:
-                    st.error("❌ Kite Connect library not available. Please install: pip install kiteconnect")
-                    _kite_ready = False
-                elif not data_manager.kite_manager.is_authenticated:
-                    st.warning("⚠️ Kite Connect not authenticated. Please authenticate in the sidebar.")
-                    _kite_ready = False
-
-                if _kite_ready:
-                    # Simple chart interface
-                    st.info("🎯 Kite Connect Live Charts - Real-time NSE data")
-            
-                    col1, col2 = st.columns(2)
-                    with col1:
-                        selected_index = st.selectbox("Select Index", ["NIFTY 50", "BANKNIFTY", "FINNIFTY"], key="kite_index_select")
-                    with col2:
-                        interval = st.selectbox("Interval", ["minute", "5minute", "15minute", "30minute", "hour"], key="kite_interval_select")
-            
-                    days_back = st.slider("Days Back", 1, 30, 7, key="kite_days_slider")
-            
-                    if st.button("📊 Load Chart", type="primary", key="load_kite_chart_btn"):
-                        try:
-                            # Map symbols to NSE tokens (approximate - may need actual instrument tokens)
-                            token_map = {
-                                "NIFTY 50": 256265,
-                                "BANKNIFTY": 260105,
-                                "FINNIFTY": 257801
-                            }
-                    
-                            token = token_map.get(selected_index)
-                            if token:
-                                with st.spinner(f"Fetching data for {selected_index}..."):
-                                    # Get historical data
-                                    from_date = datetime.now().date() - pd.Timedelta(days=days_back)
-                                    to_date = datetime.now().date()
-                            
-                                    data = data_manager.kite_manager.get_live_data(token, interval, from_date, to_date)
-                            
-                                    if data is not None and len(data) > 0:
-                                        # Create candlestick chart
-                                        fig = go.Figure(data=[go.Candlestick(
-                                            x=data.index,
-                                            open=data['open'],
-                                            high=data['high'],
-                                            low=data['low'],
-                                            close=data['close'],
-                                            name='Price'
-                                        )])
-                                
-                                        # Add EMAs
-                                        data['EMA20'] = ema(data['close'], 20)
-                                        data['EMA50'] = ema(data['close'], 50)
-                                
-                                        fig.add_trace(go.Scatter(
-                                            x=data.index,
-                                            y=data['EMA20'],
-                                            mode='lines',
-                                            name='EMA20',
-                                            line=dict(color='orange', width=1)
-                                        ))
-                                
-                                        fig.add_trace(go.Scatter(
-                                            x=data.index,
-                                            y=data['EMA50'],
-                                            mode='lines',
-                                            name='EMA50',
-                                            line=dict(color='blue', width=1)
-                                        ))
-                                
-                                        fig.update_layout(
-                                            title=f'{selected_index} Live Chart',
-                                            xaxis_title='Time',
-                                            yaxis_title='Price',
-                                            height=600,
-                                            template='plotly_dark',
-                                            showlegend=True
-                                        )
-                                
-                                        st.plotly_chart(fig, use_container_width=True)
-                                
-                                        # Show current stats
-                                        current_price = data['close'].iloc[-1]
-                                        prev_close = data['close'].iloc[-2] if len(data) > 1 else current_price
-                                        change = current_price - prev_close
-                                        change_percent = (change / prev_close) * 100
-                                
-                                        cols = st.columns(4)
-                                        cols[0].metric("Current Price", f"₹{current_price:.2f}")
-                                        cols[1].metric("Change", f"₹{change:+.2f}")
-                                        cols[2].metric("Change %", f"{change_percent:+.2f}%")
-                                        cols[3].metric("Volume", f"{data['volume'].iloc[-1]:,.0f}")
-                                    else:
-                                        st.error("❌ Could not fetch data. Check Kite Connect permissions.")
-                            else:
-                                st.error("Invalid index selection")
-                        
-                        except Exception as e:
-                            st.error(f"Error loading chart: {str(e)}")
-                            st.info("Note: Kite Connect requires proper authentication and API permissions.")
-
-                # Tab 10: Market Footprint & Volume Profile
-        except Exception as _tab_e:
-            with tabs[7]:
-                st.error(f"Error rendering 'Kite Live Charts' tab: {_tab_e}")
                 st.code(traceback.format_exc())
         try:
             with tabs[5]:
