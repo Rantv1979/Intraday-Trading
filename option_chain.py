@@ -1106,8 +1106,305 @@ class SignalBook:
         return changed
 
 
+# ----------------------------------------------------------------------------------------------- 1-lot plan (added in 2.2)
+def lot_plan(entry, lot):
+    """Entry / stop / targets and the rupee amounts for exactly ONE lot. Every call and alert is sized this way,
+    never against the whole capital. Uses the same SL / T1 / T2 rules as SignalBook."""
+    entry, lot = float(entry), int(lot or 0)
+    r = entry * SL_PCT
+    return {"entry": round(entry, 2), "sl": round(entry - r, 2),
+            "t1": round(entry + T1_R * r, 2), "t2": round(entry + T2_R * r, 2),
+            "lot": lot, "cost_1lot": round(entry * lot, 2), "risk_1lot": round(r * lot, 2),
+            "reward_t1_1lot": round(T1_R * r * lot, 2), "reward_t2_1lot": round(T2_R * r * lot, 2)}
+
+
+# ----------------------------------------------------------------------------------------------- Fibonacci 0.50 reversal (added in 2.2)
+# What it looks for, on CLOSED 5-minute candles of the index (NIFTY / SENSEX / BANKNIFTY):
+#   1. A swing leg between support and resistance: highest high and lowest low of the last FIB_WINDOW_BARS candles.
+#      Low first, then high  = UP leg (trend up, support -> resistance);  High first, then low = DOWN leg.
+#   2. The pullback against that leg (after the leg's last extreme) reaches the 0.50 retracement.
+#   3. A closed candle touches the 0.50 zone (itself or the candle before) and closes back on the trend side of 0.50 with
+#      a body in the trend direction  ->  REVERSAL (UP leg: BULLISH -> CE side, DOWN leg: BEARISH -> PE side).
+#   A pullback whose low goes past the 0.618 level is not a 0.50 reversal (TOO DEEP).
+# Only closed candles are used, and the check is repeated as of the last FIB_ACTIVE_BARS candles, so a reversal that already
+# ran on to a new high/low is still reported while it is fresh (no repainting, no look-ahead).
+FIB_WINDOW_BARS = 75          # closed 5-minute candles that define the swing high / low (~one session)
+FIB_MIN_BARS = 12             # fewer closed candles than this = no view
+FIB_MIN_LEG_PCT = 0.30        # support -> resistance distance must be at least this % of price, else it is just noise
+FIB_TOUCH_TOL_LEG = 0.05      # "touching 0.50" = within 5% of the leg size of that level ...
+FIB_TOUCH_TOL_MIN_PCT = 0.02  # ... but never tighter than this % of price
+FIB_MAX_DEPTH = 0.618         # a pullback low beyond this retracement is not a 0.50 reversal
+FIB_ACTIVE_BARS = 3           # a confirmed reversal stays "active" for this many closed candles (15 min)
+FIB_APPROACH_PCT = 0.15       # within this % above/below the 0.50 level = APPROACHING
+FIB_CONFLUENCE_PCT = 0.15     # an extra level (OI wall, previous day high/low) this close to 0.50 counts as confluence
+FIB_RATIOS = (0.382, 0.5, 0.618)
+_FIB_OPT = {"BULLISH": "CE", "BEARISH": "PE"}
+
+
+def _naive_ts(value):
+    ts = pd.Timestamp(value)
+    return ts.tz_localize(None) if ts.tzinfo is not None else ts
+
+
+def _closed_candles(candles, now, bar_s=300):
+    """Candles with valid OHLC, oldest first, WITHOUT the candle that is still forming (it repaints)."""
+    rows = [c for c in (candles or []) if c.get("date") is not None
+            and all(_num(c.get(k)) for k in ("open", "high", "low", "close"))]
+    if rows and (_naive_ts(now) - _naive_ts(rows[-1]["date"])).total_seconds() < bar_s:
+        rows = rows[:-1]
+    return rows
+
+
+def _fib_state(rows):
+    """Fibonacci state as of the last candle of `rows` (closed candles, oldest first). Pure function, no look-ahead.
+    status: NO LEG | NO PULLBACK | WAITING | APPROACHING | TOUCHED | TOO DEEP | FAILED | CONFIRMED (with 'k', the index of
+    the reversal candle in `rows`)."""
+    N = len(rows)
+    o = [float(r["open"]) for r in rows]
+    h = [float(r["high"]) for r in rows]
+    lo = [float(r["low"]) for r in rows]
+    c = [float(r["close"]) for r in rows]
+    base = max(0, N - FIB_WINDOW_BARS)
+    hi_px, lo_px = max(h[base:]), min(lo[base:])
+    hi_i = max(i for i in range(base, N) if h[i] == hi_px)        # latest bar when the extreme repeats
+    lo_i = max(i for i in range(base, N) if lo[i] == lo_px)
+    if hi_i == lo_i or (hi_px - lo_px) / hi_px * 100 < FIB_MIN_LEG_PCT:
+        return {"status": "NO LEG", "reason": f"swing range under {FIB_MIN_LEG_PCT:.2f}% of price: no usable support/resistance leg"}
+    up = lo_i < hi_i                                              # low came first, then the high: up leg
+    leg = hi_px - lo_px
+    end_i, end_px = (hi_i, hi_px) if up else (lo_i, lo_px)       # the extreme the pullback is measured from
+    start_px = lo_px if up else hi_px
+
+    def lvl(f):
+        return end_px - f * leg if up else end_px + f * leg
+
+    l50, l_max = lvl(0.5), lvl(FIB_MAX_DEPTH)
+    tol = max(leg * FIB_TOUCH_TOL_LEG, end_px * FIB_TOUCH_TOL_MIN_PCT / 100)
+    st = {"trend": "UP" if up else "DOWN", "support": lo_px, "resistance": hi_px, "leg_start": start_px, "leg_end": end_px,
+          "leg_end_i": end_i, "leg_pts": leg, "fib_382": lvl(0.382), "fib_50": l50, "fib_618": lvl(0.618),
+          "fib_max": l_max, "tol": tol}
+    pb = list(range(end_i + 1, N))                                # the pullback candles
+    if not pb:
+        return dict(st, status="NO PULLBACK", reason="price is still at the leg's extreme: no pullback yet")
+    touch = {j: (lo[j] <= l50 + tol) if up else (h[j] >= l50 - tol) for j in pb}
+    ext, depth = None, {}
+    for j in pb:
+        ext = (lo[j] if ext is None else min(ext, lo[j])) if up else (h[j] if ext is None else max(ext, h[j]))
+        depth[j] = ((end_px - ext) if up else (ext - end_px)) / leg
+    k = None
+    for j in pb:
+        near = touch[j] or touch.get(j - 1, False)
+        body_ok = (c[j] > l50 and c[j] > o[j]) if up else (c[j] < l50 and c[j] < o[j])
+        if near and body_ok and depth[j] <= FIB_MAX_DEPTH:
+            k = j
+            break
+    st["depth"] = depth[pb[-1]]
+    if k is not None:
+        later = range(k + 1, N)
+        failed = any((c[j] < l50 - tol) if up else (c[j] > l50 + tol) for j in later) \
+            or any((lo[j] < l_max) if up else (h[j] > l_max) for j in later)
+        touch_j = max(j for j in pb if j <= k and touch[j])
+        return dict(st, status="FAILED" if failed else "CONFIRMED", k=k, touch_i=touch_j,
+                    reason="reversal candle closed beyond 0.50, then price fell back through it" if failed else "")
+    if st["depth"] > FIB_MAX_DEPTH:
+        return dict(st, status="TOO DEEP", reason=f"pullback reached {st['depth']:.2f} of the leg, past {FIB_MAX_DEPTH}")
+    touched = [j for j in pb if touch[j]]
+    if touched and N - 1 - touched[-1] < FIB_ACTIVE_BARS:
+        return dict(st, status="TOUCHED", touch_i=touched[-1],
+                    reason="0.50 touched, waiting for a closed candle that rejects it")
+    gap = ((c[-1] - l50) if up else (l50 - c[-1])) / c[-1] * 100
+    if 0 <= gap <= FIB_APPROACH_PCT:
+        return dict(st, status="APPROACHING", reason=f"{gap:.2f}% from the 0.50 level")
+    return dict(st, status="WAITING", reason=f"{abs(gap):.2f}% {'above' if gap >= 0 else 'beyond'} the 0.50 level")
+
+
+def fib_reversal_view(candles, now, levels=None):
+    """Status of the Fibonacci 0.50 reversal for ONE index from its 5-minute candles (kite.historical_data rows).
+    `levels` = optional {name: price} extra support/resistance levels (OI walls, previous day high/low) for confluence.
+    Returns a dict; 'status' is one of NO DATA | STALE | NO LEG | NO PULLBACK | WAITING | APPROACHING | TOUCHED |
+    TOO DEEP | FAILED | EXPIRED | REVERSAL. Only REVERSAL carries a 'signal' (BULLISH / BEARISH) and an 'option_type'."""
+    out = {"status": "NO DATA", "signal": None, "option_type": None, "trend": None, "reason": None, "bars": 0,
+           "candle_time": None, "stale": False, "confluence": []}
+    rows = _closed_candles(candles, now)
+    out["bars"] = len(rows)
+    if len(rows) < FIB_MIN_BARS:
+        out["reason"] = f"only {len(rows)} closed five-minute candles (need {FIB_MIN_BARS})" if rows else "no candles"
+        return out
+    N = len(rows)
+    last_start = _naive_ts(rows[-1]["date"])
+    out["candle_time"] = f"{last_start:%d %b %H:%M}"
+    last = float(rows[-1]["close"])
+    out["last"] = last
+    stale = (_naive_ts(now) - last_start).total_seconds() > MOM_STALE_MIN * 60
+
+    chosen = _fib_state(rows)
+    if chosen["status"] != "CONFIRMED":
+        # a reversal that fired 1-2 candles ago may already have run to a new extreme: look at the state as of those candles
+        for back in range(1, FIB_ACTIVE_BARS):
+            m = N - back
+            if m < FIB_MIN_BARS:
+                break
+            st = _fib_state(rows[:m])
+            if st["status"] != "CONFIRMED" or N - 1 - st["k"] >= FIB_ACTIVE_BARS:
+                continue
+            up, l50, tol = st["trend"] == "UP", st["fib_50"], st["tol"]
+            later = rows[st["k"] + 1:]
+            broke = any((float(r["close"]) < l50 - tol) if up else (float(r["close"]) > l50 + tol) for r in later) \
+                or any((float(r["low"]) < st["fib_max"]) if up else (float(r["high"]) > st["fib_max"]) for r in later)
+            if not broke:
+                chosen = st
+                break
+    status = chosen["status"]
+    if status == "CONFIRMED":
+        bars_since = N - 1 - chosen["k"]
+        status = "REVERSAL" if bars_since < FIB_ACTIVE_BARS else "EXPIRED"
+        chosen = dict(chosen, bars_since=bars_since)
+    out.update({key: chosen[key] for key in ("trend", "support", "resistance", "leg_start", "leg_end", "leg_pts", "fib_382",
+                                              "fib_50", "fib_618", "tol", "depth", "reason") if key in chosen})
+    out["status"] = status
+    if "fib_50" in out:
+        out["dist_to_50_pct"] = (last - out["fib_50"]) / last * 100
+
+    def hhmm(i):
+        return f"{_naive_ts(rows[i]['date']):%H:%M}"
+
+    if "touch_i" in chosen:
+        out["touch_time"] = hhmm(chosen["touch_i"])
+    if status in ("REVERSAL", "EXPIRED"):
+        k = chosen["k"]
+        out["reversal_time"] = hhmm(k)                                               # candle start
+        out["signal_time"] = f"{_naive_ts(rows[k]['date']) + pd.Timedelta(minutes=5):%H:%M}"   # candle close = when it was known
+        out["bars_since"] = chosen["bars_since"]
+        out["reason"] = (f"{chosen['trend']} leg, pullback held 0.50 ({chosen['fib_50']:,.1f}); reversal candle {out['reversal_time']}"
+                         f" closed {'above' if chosen['trend'] == 'UP' else 'below'} it, {chosen['bars_since']} candle(s) ago")
+    if status == "REVERSAL":
+        out["signal"] = "BULLISH" if chosen["trend"] == "UP" else "BEARISH"
+        out["option_type"] = _FIB_OPT[out["signal"]]
+    if levels and "fib_50" in out:
+        for name, px in levels.items():
+            if not _num(px) or px <= 0:
+                continue
+            for where, ref in (("0.50 level", out["fib_50"]), ("swing support/resistance", out["leg_start"]),
+                               ("swing support/resistance", out["leg_end"])):
+                gap = abs(px - ref) / ref * 100
+                if gap <= FIB_CONFLUENCE_PCT:
+                    out["confluence"].append({"name": name, "price": float(px), "near": where, "gap_pct": round(gap, 3)})
+                    break
+    if stale:
+        out.update(stale=True, signal=None, option_type=None, status="STALE",
+                   reason=f"last closed candle is {out['candle_time']} (market closed or feed delayed)")
+    return out
+
+
+def fib_call_plan(fib, chain, atm):
+    """The ATM option on the reversal's side with its ONE-lot plan; None unless a REVERSAL is active."""
+    if not fib or fib.get("status") != "REVERSAL" or not fib.get("option_type") or chain is None or chain.empty:
+        return None
+    row = _opt_row(chain, fib["option_type"], atm)
+    if row is None or not _num(row.get("ltp")) or float(row["ltp"]) <= 0:
+        return None
+    plan = lot_plan(row["ltp"], row["lot"])
+    plan.update(symbol=row["symbol"], strike=float(row["strike"]), type=fib["option_type"], moneyness=row["moneyness"],
+                direction=fib["signal"], basis=f"Fibonacci 0.50 reversal ({fib['trend']} leg)")
+    return plan
+
+
+# ----------------------------------------------------------------------------------------------- Delta / Gamma rising alert (added in 2.2)
+# A strike whose |delta| AND gamma are both climbing is one the market is moving into: the option is becoming more responsive
+# (for an OTM strike that is spot approaching it; an ITM strike has rising delta but falling gamma, so it never alerts).
+# Greeks come from add_option_metrics() (Black-Scholes on the bid/ask mid), and are compared with the same strike's snapshot
+# from GREEK_REF_MIN_AGE_S or more ago. CE rising = bullish side, PE rising = bearish side (|delta| is used for puts).
+GREEK_REF_MIN_AGE_S = 300     # compare with the latest snapshot at least this old (5 minutes)
+GREEK_DELTA_RISE = 0.03       # |delta| must have risen by at least this much (absolute)
+GREEK_GAMMA_RISE_PCT = 10.0   # gamma must have risen by at least this %
+GREEK_STRIKES = 6             # only ATM +/- this many strikes are watched
+GREEK_MIN_PREMIUM = 10.0      # rupees: cheaper options give huge % Greek changes from tiny prices, not from the market
+GREEK_MAX_SPREAD_PCT = 3.0    # wider bid-ask than this = not tradable, so no alert
+GREEK_DELTA_BAND = (0.15, 0.80)   # |delta| must sit here now (skips lottery tickets and deep ITM)
+GREEK_COOLDOWN_S = 900        # one notification per contract per 15 minutes (it stays in the list while it qualifies)
+
+
+class GreekAlertTracker:
+    """Keeps (time, |delta|, gamma, premium, spot) snapshots per contract and raises alerts for strikes whose delta and
+    gamma are both rising. Held in st.session_state by the caller. Analysis only: nothing here places an order."""
+
+    def __init__(self, max_age_s=1800):
+        self.snaps = {}
+        self.last_alert = {}      # token -> time of the last notification
+        self.history = []         # every alert that was notified
+        self.max_age_s = max_age_s
+
+    def record(self, metrics, spot, now=None):
+        """`metrics` = add_option_metrics(...) output (needs token, ltp, delta, gamma). One snapshot per contract per 20 s."""
+        now = time.time() if now is None else now
+        for _, r in metrics.iterrows():
+            d, g, p = r.get("delta"), r.get("gamma"), r.get("ltp")
+            if not (_num(d) and _num(g) and _num(p)) or "token" not in r:
+                continue
+            rows = self.snaps.setdefault(int(r["token"]), [])
+            if not rows or now - rows[-1][0] >= 20:
+                rows.append((now, abs(float(d)), float(g), float(p), float(spot)))
+            while rows and now - rows[0][0] > self.max_age_s:
+                rows.pop(0)
+
+    def _ref(self, token, now):
+        best = None
+        for snap in self.snaps.get(int(token), []):
+            if now - snap[0] >= GREEK_REF_MIN_AGE_S:
+                best = snap
+        return best
+
+    def scan(self, metrics, spot, now, index, atm, step, expiry=None, mom=None):
+        """Strikes whose |delta| and gamma are both rising, strongest delta rise first. Each alert carries 'is_new'
+        (True once per cooldown: this is the one to notify) and a ONE-lot plan. Call record() first."""
+        found = []
+        if metrics is None or metrics.empty or not _is_positive_number(spot):
+            return found
+        for _, r in metrics.iterrows():
+            if abs(float(r["strike"]) - atm) > GREEK_STRIKES * step + 1e-9 or "token" not in r:
+                continue
+            d, g, p, spread = r.get("delta"), r.get("gamma"), r.get("ltp"), r.get("spread_pct")
+            if not (_num(d) and _num(g) and _num(p) and _num(spread)):
+                continue
+            d_now, g_now, p_now = abs(float(d)), float(g), float(p)
+            if p_now < GREEK_MIN_PREMIUM or spread > GREEK_MAX_SPREAD_PCT or not (GREEK_DELTA_BAND[0] <= d_now <= GREEK_DELTA_BAND[1]):
+                continue
+            ref = self._ref(r["token"], now)
+            if ref is None or ref[2] <= 0:
+                continue
+            d_chg, g_chg = d_now - ref[1], (g_now / ref[2] - 1) * 100
+            if d_chg < GREEK_DELTA_RISE or g_chg < GREEK_GAMMA_RISE_PCT:
+                continue
+            direction = "BULLISH" if r["type"] == "CE" else "BEARISH"
+            token = int(r["token"])
+            plan = lot_plan(p_now, r.get("lot"))
+            minutes = (now - ref[0]) / 60
+            alert = {
+                "id": f"G-{index}-{r['symbol']}-{dt.datetime.fromtimestamp(now, IST):%H%M%S}",
+                "time": f"{dt.datetime.fromtimestamp(now, IST):%H:%M:%S}", "index": index,
+                "expiry": None if expiry is None else str(expiry), "symbol": r["symbol"], "strike": float(r["strike"]),
+                "type": r["type"], "moneyness": r.get("moneyness"), "direction": direction,
+                "delta": float(d), "delta_ref": ref[1], "delta_change": d_chg,
+                "gamma": g_now, "gamma_ref": ref[2], "gamma_change_pct": g_chg, "minutes": minutes,
+                "ltp": p_now, "premium_change_pct": _pct(p_now, ref[3]), "spot_change_pct": _pct(float(spot), ref[4]),
+                "momentum_agrees": None if not mom or mom.get("direction") not in ("BULLISH", "BEARISH") else mom["direction"] == direction,
+                "is_new": now - self.last_alert.get(token, 0.0) >= GREEK_COOLDOWN_S, "plan": plan,
+                "why": (f"{index} {float(r['strike']):,.0f} {r['type']}: |delta| {ref[1]:.2f} -> {d_now:.2f} (+{d_chg:.2f}), "
+                        f"gamma +{g_chg:.0f}% in {minutes:.0f} min, premium {p_now:,.2f}; 1 lot costs {plan['cost_1lot']:,.0f}"),
+            }
+            found.append(alert)
+        found.sort(key=lambda a: a["delta_change"], reverse=True)
+        for a in found:
+            if a["is_new"]:
+                tok = int(metrics.loc[metrics["symbol"] == a["symbol"], "token"].iloc[0])
+                self.last_alert[tok] = now
+                self.history.append(a)
+        self.history = self.history[-200:]
+        return found
+
+
 # ----------------------------------------------------------------------------------------------- module contract
-MODULE_VERSION = "2.1.0"
+MODULE_VERSION = "2.2.0"
 PAPER_ONLY = True
 ORDER_EXECUTION_ENABLED = False
 
@@ -1116,4 +1413,5 @@ def module_health():
     return {"version": MODULE_VERSION, "paper_only": PAPER_ONLY,
             "order_execution_enabled": ORDER_EXECUTION_ENABLED,
             "analytics": ["full_expiry_pcr", "max_pain", "oi_concentration", "data_quality",
-                          "model_iv_greeks", "paper_performance"]}
+                          "model_iv_greeks", "paper_performance",
+                          "fib50_reversal", "greek_alerts", "one_lot_plan"]}
