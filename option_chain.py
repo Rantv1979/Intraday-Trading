@@ -1,3 +1,1003 @@
+"""
+Option-chain analysis for NIFTY and SENSEX from Kite Connect data.
+
+Data used (all from Kite):
+  kite.instruments("NFO"/"BFO")        -> contracts, strikes, expiries, lot sizes
+  kite.quote([...])                    -> LTP, OI, volume, previous close (ONE call for the whole window)
+  kite.historical_data(..., oi=True)   -> previous-day closing OI (cached once per day per contract)
+
+OI build-up (applied to each option contract's premium and OI):
+  premium up   + OI up   = Long Build-up      premium down + OI up   = Short Build-up
+  premium up   + OI down = Short Covering     premium down + OI down = Long Unwinding
+
+Reading the build-up per side (market convention, call/put writers are the "short" side):
+  CE long build-up / CE short covering / PE short build-up / PE long unwinding  -> bullish
+  CE short build-up / CE long unwinding / PE long build-up / PE short covering  -> bearish
+
+Trade calls are MOMENTUM based: the index must be moving (5-minute candles from Kite) AND the option chain must agree
+(build-up, premium, OI walls, PCR) before a call is issued. See momentum_view() and research().
+
+Everything here is analysis for PAPER trading. Nothing in this module sends an order.
+"""
+import datetime as dt
+import time
+import math
+import statistics
+from zoneinfo import ZoneInfo
+
+import pandas as pd
+
+INDEX_CONFIG = {
+    "NIFTY": {"exchange": "NFO", "name": "NIFTY", "spot_key": "NSE:NIFTY 50", "step": 50},
+    "SENSEX": {"exchange": "BFO", "name": "SENSEX", "spot_key": "BSE:SENSEX", "step": 100},
+    "BANKNIFTY": {"exchange": "NFO", "name": "BANKNIFTY", "spot_key": "NSE:NIFTY BANK", "step": 100},
+}
+CALL_INDICES = ("NIFTY", "SENSEX")     # trade calls are scanned for these; BANKNIFTY is chain + hedge only
+
+PRICE_BAND_PCT = 0.25      # premium moves smaller than this are treated as flat
+OI_BAND_PCT = 0.50         # OI moves smaller than this are treated as unchanged
+BIAS_STRIKES = 3           # ATM +/- this many strikes decide the OI bias
+BIAS_THRESHOLD = 0.20      # |score| below this = neutral / range
+
+# (option type, build-up) -> +1 bullish, -1 bearish
+_DIRECTION = {
+    ("CE", "Long Build-up"): +1, ("CE", "Short Covering"): +1,
+    ("CE", "Short Build-up"): -1, ("CE", "Long Unwinding"): -1,
+    ("PE", "Short Build-up"): +1, ("PE", "Long Unwinding"): +1,
+    ("PE", "Long Build-up"): -1, ("PE", "Short Covering"): -1,
+}
+
+
+# ----------------------------------------------------------------------------------------------- settings added in 2.1
+IST = dt.timezone(dt.timedelta(hours=5, minutes=30))
+QUOTE_STALE_S = 180          # a core option quote older than this (exchange timestamp) is stale
+CORE_STRIKES = 3             # the data-quality gate looks at ATM +/- this many strikes (far strikes are often illiquid)
+MAX_SPREAD_PCT = 1.5         # ATM option bid-ask spread must be at most this % of its mid price
+WALL_RANGE_PCT = 4.0         # OI walls are searched within +/- this % of spot (a wall 10% away is not a wall)
+PREV_OI_RETRY_S = 600        # a failed previous-day OI request is retried after this many seconds, not on every refresh
+# Paper-trade costs, NSE/BSE index options, rates in force from 1 April 2026 (check your broker's contract note)
+COST_BROKERAGE_PER_ORDER = 20.0
+COST_STT_SELL_PCT = 0.15     # % of premium, sell side
+COST_TXN_NSE_PCT = 0.03553   # % of premium turnover, both sides (NSE)
+COST_TXN_BSE_PCT = 0.0325    # % of premium turnover, both sides (BSE: SENSEX)
+COST_SEBI_PER_CRORE = 10.0
+COST_STAMP_BUY_PCT = 0.003
+COST_GST_PCT = 18.0          # on brokerage + exchange charge + SEBI fee
+DEFAULT_SLIPPAGE_PER_UNIT = 0.25   # rupees per option unit, each way (an assumption: set it from your own fills)
+
+
+def _infer_step(chain):
+    ks = sorted(set(pd.to_numeric(chain["strike"], errors="coerce").dropna()))
+    gaps = [b - a for a, b in zip(ks, ks[1:]) if b - a > 0]
+    return min(gaps) if gaps else None
+
+
+def trade_charges(entry, exit_price, qty, exchange):
+    """Estimated brokerage + statutory charges for ONE option round trip (buy, then sell), in rupees."""
+    buy, sell = float(entry) * qty, float(exit_price) * qty
+    brokerage = 2 * COST_BROKERAGE_PER_ORDER
+    txn = (COST_TXN_NSE_PCT if exchange == "NFO" else COST_TXN_BSE_PCT) / 100 * (buy + sell)
+    sebi = COST_SEBI_PER_CRORE / 1e7 * (buy + sell)
+    stt = COST_STT_SELL_PCT / 100 * sell
+    stamp = COST_STAMP_BUY_PCT / 100 * buy
+    gst = COST_GST_PCT / 100 * (brokerage + txn + sebi)
+    return round(brokerage + txn + sebi + stt + stamp + gst, 2)
+
+
+# ----------------------------------------------------------------------------------------------- validation and analytics helpers
+
+def _is_positive_number(value):
+    try:
+        return value is not None and math.isfinite(float(value)) and float(value) > 0
+    except (TypeError, ValueError):
+        return False
+
+
+def _is_nonnegative_number(value):
+    try:
+        return value is not None and math.isfinite(float(value)) and float(value) >= 0
+    except (TypeError, ValueError):
+        return False
+
+
+def _safe_float(value):
+    try:
+        value = float(value)
+        return value if math.isfinite(value) else None
+    except (TypeError, ValueError):
+        return None
+
+
+def data_quality_report(chain, stale_after_s=180, atm=None, step=None):
+    """Summarise completeness and quote age; unknown timestamps are reported separately.
+    With `atm` given, only ATM +/- CORE_STRIKES strikes are judged (the contracts a call is built on)."""
+    if chain is None or chain.empty:
+        return {"status": "INVALID", "rows": 0, "valid_quotes": 0, "coverage_pct": 0.0,
+                "missing_ltp": 0, "missing_oi": 0, "stale_quotes": 0, "unknown_timestamps": 0}
+    scope = "whole chain"
+    if atm is not None:
+        st_ = step or _infer_step(chain)
+        if st_:
+            core = chain[(pd.to_numeric(chain["strike"], errors="coerce") - atm).abs() <= CORE_STRIKES * st_ + 1e-9]
+            if len(core):
+                chain, scope = core, f"ATM +/-{CORE_STRIKES} strikes"
+    rows = len(chain)
+    ltp_ok = chain["ltp"].map(_is_positive_number) if "ltp" in chain else pd.Series(False, index=chain.index)
+    oi_ok = chain["oi"].map(_is_nonnegative_number) if "oi" in chain else pd.Series(False, index=chain.index)
+    valid = ltp_ok & oi_ok
+    coverage = float(valid.mean() * 100)
+    ages = pd.to_numeric(chain["quote_age_s"], errors="coerce") if "quote_age_s" in chain else pd.Series(float("nan"), index=chain.index)
+    stale = ages > stale_after_s
+    stale_count = int(stale.sum())
+    unknown = int(ages.isna().sum())
+    status = "INVALID" if coverage < 70 else "WARNING" if coverage < 95 or stale_count or unknown else "VALID"
+    return {"status": status, "rows": rows, "valid_quotes": int(valid.sum()),
+            "coverage_pct": round(coverage, 2), "missing_ltp": int((~ltp_ok).sum()),
+            "missing_oi": int((~oi_ok).sum()), "stale_quotes": stale_count,
+            "unknown_timestamps": unknown, "stale_after_s": stale_after_s, "scope": scope}
+
+
+def validate_chain(chain):
+    """Return actionable structural validation errors without mutating the input."""
+    errors = []
+    required = {"strike", "type", "symbol", "ltp", "oi"}
+    if chain is None:
+        return ["chain is None"]
+    missing = sorted(required - set(chain.columns))
+    if missing:
+        errors.append("missing columns: " + ", ".join(missing))
+        return errors
+    if chain.empty:
+        errors.append("chain contains no contracts")
+        return errors
+    if not chain["type"].isin(["CE", "PE"]).all():
+        errors.append("unexpected option type")
+    if chain["strike"].isna().any() or (pd.to_numeric(chain["strike"], errors="coerce") <= 0).any():
+        errors.append("invalid strike values")
+    if chain["symbol"].duplicated().any():
+        errors.append("duplicate contract symbols")
+    return errors
+
+
+def black_scholes_greeks(spot, strike, years, rate, volatility, option_type):
+    """European Black-Scholes Greeks (per underlying unit); inputs are decimals and years."""
+    if not all(_is_positive_number(x) for x in (spot, strike, years, volatility)):
+        return {"delta": None, "gamma": None, "theta": None, "vega": None}
+    if option_type not in ("CE", "PE"):
+        raise ValueError("option_type must be CE or PE")
+    try:
+        from statistics import NormalDist
+        sqrt_t = math.sqrt(years)
+        d1 = (math.log(spot / strike) + (rate + 0.5 * volatility ** 2) * years) / (volatility * sqrt_t)
+        d2 = d1 - volatility * sqrt_t
+        pdf = math.exp(-0.5 * d1 * d1) / math.sqrt(2 * math.pi)
+        cdf1, cdf2 = NormalDist().cdf(d1), NormalDist().cdf(d2)
+        discount = math.exp(-rate * years)
+        gamma = pdf / (spot * volatility * sqrt_t)
+        vega = spot * pdf * sqrt_t / 100.0  # per 1 volatility percentage point
+        if option_type == "CE":
+            delta = cdf1
+            theta = (-(spot * pdf * volatility) / (2 * sqrt_t) - rate * strike * discount * cdf2) / 365
+        else:
+            delta = cdf1 - 1
+            theta = (-(spot * pdf * volatility) / (2 * sqrt_t) + rate * strike * discount * NormalDist().cdf(-d2)) / 365
+        return {"delta": delta, "gamma": gamma, "theta": theta, "vega": vega,
+                "model": "Black-Scholes European", "assumption": "continuous rate; no dividends"}
+    except (ValueError, OverflowError, ZeroDivisionError):
+        return {"delta": None, "gamma": None, "theta": None, "vega": None}
+
+
+def add_option_metrics(chain, spot, expiry, valuation_time=None, rate=0.06):
+    """Add model-derived IV/Greeks where bid/ask/LTP permit; leaves unavailable values null.
+
+    IV is solved by bisection against the midpoint when valid bid/ask exists, otherwise LTP.
+    Expiry is a date/datetime; valuation_time should be exchange-local and timezone-consistent.
+    """
+    out = chain.copy()
+    valuation_time = valuation_time or dt.datetime.now()
+    if isinstance(expiry, str):
+        expiry = dt.datetime.fromisoformat(expiry).date()
+    expiry_dt = expiry if isinstance(expiry, dt.datetime) else dt.datetime.combine(expiry, dt.time(15, 30))
+    if expiry_dt.tzinfo is not None:
+        expiry_dt = expiry_dt.replace(tzinfo=None)
+    if valuation_time.tzinfo is not None:
+        valuation_time = valuation_time.replace(tzinfo=None)
+    years = max((expiry_dt - valuation_time).total_seconds(), 0) / (365.0 * 24 * 3600)
+    ivs, deltas, gammas, thetas, vegas, sources = [], [], [], [], [], []
+    for _, row in out.iterrows():
+        bid, ask, ltp = _safe_float(row.get("bid")), _safe_float(row.get("ask")), _safe_float(row.get("ltp"))
+        mid = (bid + ask) / 2 if bid is not None and ask is not None and ask >= bid and bid > 0 else ltp
+        iv = None
+        if _is_positive_number(mid) and _is_positive_number(spot) and years > 0:
+            low, high = 0.01, 5.0
+            for _ in range(70):
+                vol = (low + high) / 2
+                g = black_scholes_price(float(spot), float(row["strike"]), years, rate, vol, row["type"])
+                if g is None:
+                    break
+                if g > mid:
+                    high = vol
+                else:
+                    low = vol
+            candidate = (low + high) / 2
+            model_price = black_scholes_price(float(spot), float(row["strike"]), years, rate, candidate, row["type"])
+            if model_price is not None and abs(model_price - mid) <= max(0.05, mid * 0.02):
+                iv = candidate
+        greeks = black_scholes_greeks(float(spot), float(row["strike"]), years, rate, iv, row["type"]) if iv else {}
+        ivs.append(iv * 100 if iv is not None else None)
+        deltas.append(greeks.get("delta")); gammas.append(greeks.get("gamma"))
+        thetas.append(greeks.get("theta")); vegas.append(greeks.get("vega"))
+        sources.append("MIDPOINT" if bid is not None and ask is not None and ask >= bid and bid > 0 else "LTP" if ltp else "UNAVAILABLE")
+    out["iv_pct"] = ivs
+    out["delta"] = deltas
+    out["gamma"] = gammas
+    out["theta_per_day"] = thetas
+    out["vega_per_iv_point"] = vegas
+    out["iv_price_source"] = sources
+    out["greeks_model"] = "Black-Scholes; model-derived"
+    return out
+
+
+def black_scholes_price(spot, strike, years, rate, volatility, option_type):
+    if not all(_is_positive_number(x) for x in (spot, strike, years, volatility)):
+        return None
+    from statistics import NormalDist
+    sqrt_t = math.sqrt(years)
+    d1 = (math.log(spot / strike) + (rate + 0.5 * volatility ** 2) * years) / (volatility * sqrt_t)
+    d2 = d1 - volatility * sqrt_t
+    n = NormalDist()
+    if option_type == "CE":
+        return spot * n.cdf(d1) - strike * math.exp(-rate * years) * n.cdf(d2)
+    return strike * math.exp(-rate * years) * n.cdf(-d2) - spot * n.cdf(-d1)
+
+
+def dashboard_payload(chain, view, spot, expiry=None, full_chain=None):
+    """Framework-neutral payload for a redesigned Streamlit/UI tab."""
+    base = full_chain if full_chain is not None and not full_chain.empty else chain
+    return {"market": {"spot": _safe_float(spot), "expiry": str(expiry) if expiry else None,
+                       "atm": view.get("atm"), "direction": view.get("direction"),
+                       "strength": view.get("strength")},
+            "analytics": full_expiry_metrics(base, spot),
+            "data_quality": data_quality_report(chain),
+            "chain": wide_view(chain) if chain is not None and not chain.empty else pd.DataFrame(),
+            "research": view.get("research", {})}
+
+
+def simulation_performance(signals):
+    """Descriptive paper-simulation statistics using recorded net P&L when available."""
+    rows = [s for s in (signals or []) if s.get("status") not in _OPEN and
+            s.get("pnl_net_per_lot", s.get("pnl_per_lot")) is not None]
+    values = [float(s.get("pnl_net_per_lot", s.get("pnl_per_lot"))) for s in rows]
+    wins = [x for x in values if x > 0]
+    losses = [x for x in values if x < 0]
+    gross_profit, gross_loss = sum(wins), abs(sum(losses))
+    equity, peak, max_dd = 0.0, 0.0, 0.0
+    for value in values:
+        equity += value
+        peak = max(peak, equity)
+        max_dd = max(max_dd, peak - equity)
+    expectancy = statistics.mean(values) if values else None
+    return {"trades": len(values), "wins": len(wins), "losses": len(losses),
+            "win_rate_pct": len(wins) / len(values) * 100 if values else None,
+            "gross_profit": gross_profit, "gross_loss": gross_loss,
+            "profit_factor": gross_profit / gross_loss if gross_loss else (float("inf") if gross_profit else None),
+            "expectancy_per_lot": expectancy, "net_pnl_per_lot": sum(values),
+            "max_drawdown_per_lot": max_dd}
+
+
+# ----------------------------------------------------------------------------------------------- contracts
+def load_contracts(kite, index):
+    """All CE/PE contracts of the index (DataFrame). Raises on API failure; caller caches the result."""
+    cfg = INDEX_CONFIG[index]
+    df = pd.DataFrame(kite.instruments(cfg["exchange"]))
+    if df.empty:
+        return df
+    df = df[(df["name"] == cfg["name"]) & (df["instrument_type"].isin(["CE", "PE"]))].copy()
+    df["expiry"] = pd.to_datetime(df["expiry"]).dt.date
+    return df.reset_index(drop=True)
+
+
+def list_expiries(contracts, today=None, limit=4):
+    """Return upcoming expiries. Pass an exchange-local date explicitly in production."""
+    today = today or dt.datetime.now().date()
+    if contracts is None or contracts.empty or "expiry" not in contracts:
+        return []
+    expiries = pd.to_datetime(contracts["expiry"], errors="coerce").dt.date
+    return sorted(e for e in expiries.dropna().unique() if e >= today)[:limit]
+
+
+def atm_strike(spot, strikes):
+    return min(strikes, key=lambda s: abs(s - spot))
+
+
+def select_window(contracts, expiry, spot, n_strikes):
+    """Contracts of one expiry for ATM +/- n_strikes."""
+    sub = contracts[contracts["expiry"] == expiry]
+    strikes = sorted(sub["strike"].unique())
+    if not strikes:
+        return sub.iloc[0:0], None
+    atm = atm_strike(spot, strikes)
+    i = strikes.index(atm)
+    keep = set(strikes[max(0, i - n_strikes): i + n_strikes + 1])
+    return sub[sub["strike"].isin(keep)].copy(), atm
+
+
+def moneyness(strike, opt_type, atm, strikes):
+    """ATM / ITM-k / OTM-k counted in strikes away from ATM."""
+    ordered = sorted(strikes)
+    k = ordered.index(strike) - ordered.index(atm)
+    if k == 0:
+        return "ATM"
+    itm = (k < 0) if opt_type == "CE" else (k > 0)
+    return f"{'ITM' if itm else 'OTM'}-{abs(k)}"
+
+
+# ----------------------------------------------------------------------------------------------- data fetch
+def fetch_quotes(kite, exchange, symbols, extra_keys=(), chunk=200, pause=0.36, retries=1):
+    """Fetch quotes in conservative chunks with bounded retry and rate-limit spacing.
+
+    Kite's endpoint limits can change; keep chunk configurable and below the documented
+    maximum applicable to the account/API version. Failed chunks raise instead of silently
+    returning a partial chain.
+    """
+    if chunk <= 0:
+        raise ValueError("chunk must be positive")
+    out = {}
+    keys = list(dict.fromkeys(list(extra_keys) + [f"{exchange}:{s}" for s in symbols]))
+    last_call = 0.0
+    for i in range(0, len(keys), chunk):
+        batch = keys[i:i + chunk]
+        error = None
+        for attempt in range(retries + 1):
+            wait = pause - (time.monotonic() - last_call)
+            if wait > 0:
+                time.sleep(wait)
+            try:
+                result = kite.quote(batch)
+                if result is None:
+                    raise RuntimeError("Kite returned an empty quote response")
+                out.update(result)
+                error = None
+                break
+            except Exception as exc:
+                error = exc
+                if attempt < retries:
+                    time.sleep(1.0)
+            finally:
+                last_call = time.monotonic()
+        if error is not None:
+            raise RuntimeError(f"Kite quote request failed for chunk {i // chunk + 1}: {error}") from error
+    return out
+
+
+def parse_spot(quotes, index):
+    q = quotes.get(INDEX_CONFIG[index]["spot_key"], {})
+    ltp = q.get("last_price")
+    prev = (q.get("ohlc") or {}).get("close")
+    valid = _is_positive_number(ltp) and _is_positive_number(prev)
+    return {"ltp": float(ltp) if _is_positive_number(ltp) else None,
+            "prev_close": float(prev) if _is_positive_number(prev) else None,
+            "change_pct": _pct(float(ltp), float(prev)) if valid else None,
+            "token": q.get("instrument_token"), "timestamp": q.get("timestamp") or q.get("last_trade_time"),
+            "data_quality": "VALID" if valid else "MISSING_OR_INVALID"}
+
+
+def fetch_spot(kite, index):
+    return parse_spot(fetch_quotes(kite, INDEX_CONFIG[index]["exchange"], [], [INDEX_CONFIG[index]["spot_key"]]), index)
+
+
+_PREV_OI_FAILED = {}
+
+
+def fetch_prev_oi(kite, tokens, cache, today=None, pause=0.36):
+    """Previous trading day's closing OI per token, cached in `cache` ({(date, token): oi or None}).
+    Kite allows ~3 historical calls/second, so new tokens are fetched with a pause."""
+    today = today or dt.date.today()
+    last_call = 0.0
+    for tok in tokens:
+        key = (today, int(tok))
+        if key in cache or time.time() - _PREV_OI_FAILED.get(key, 0.0) < PREV_OI_RETRY_S:
+            continue
+        wait = pause - (time.time() - last_call)
+        if wait > 0:
+            time.sleep(wait)
+        try:
+            rows = kite.historical_data(int(tok), dt.datetime.combine(today - dt.timedelta(days=10), dt.time()),
+                                        dt.datetime.combine(today, dt.time()), "day", oi=True)
+            prior = [r for r in rows if pd.to_datetime(r["date"]).date() < today and r.get("oi") is not None]
+            cache[key] = float(prior[-1]["oi"]) if prior else None
+        except Exception:
+            # A failure is not cached as "no data": it is retried after PREV_OI_RETRY_S (not on every refresh).
+            cache.pop(key, None)
+            _PREV_OI_FAILED[key] = time.time()
+        last_call = time.time()
+    return {int(t): cache.get((today, int(t))) for t in tokens}
+
+
+# ----------------------------------------------------------------------------------------------- classification
+def classify_buildup(price_chg_pct, oi_chg_pct):
+    if price_chg_pct is None or oi_chg_pct is None or pd.isna(price_chg_pct) or pd.isna(oi_chg_pct):
+        return "n/a"
+    if abs(price_chg_pct) < PRICE_BAND_PCT or abs(oi_chg_pct) < OI_BAND_PCT:
+        return "No clear build"
+    if price_chg_pct > 0:
+        return "Long Build-up" if oi_chg_pct > 0 else "Short Covering"
+    return "Short Build-up" if oi_chg_pct > 0 else "Long Unwinding"
+
+
+def _pct(new, old):
+    return (new / old - 1) * 100 if new is not None and old not in (None, 0) else None
+
+
+class SnapshotStore:
+    """Keeps recent (time, premium, OI) snapshots per contract so build-up can also be judged over the last
+    ~10-30 minutes, not only against yesterday's close. Held in st.session_state by the caller."""
+
+    def __init__(self, max_age_s=3600):
+        self.data = {}
+        self.max_age_s = max_age_s
+
+    def record(self, token, ltp, oi, now=None):
+        now = time.time() if now is None else now
+        rows = self.data.setdefault(int(token), [])
+        if not rows or now - rows[-1][0] >= 20:       # at most one snapshot per 20 s
+            rows.append((now, ltp, oi))
+        while rows and now - rows[0][0] > self.max_age_s:
+            rows.pop(0)
+
+    def reference(self, token, now=None, min_age_s=600):
+        """Most recent snapshot at least `min_age_s` old; else None (not enough history yet)."""
+        now = time.time() if now is None else now
+        best = None
+        for ts, ltp, oi in self.data.get(int(token), []):
+            if now - ts >= min_age_s:
+                best = (ts, ltp, oi)
+        return best
+
+
+# ----------------------------------------------------------------------------------------------- chain build
+def build_chain(contracts_window, quotes, exchange, prev_oi, snapshots, atm, all_strikes, now=None):
+    """One row per contract with LTP, OI, day and intraday build-up. Returns a DataFrame."""
+    now = time.time() if now is None else now
+    rows = []
+    for _, c in contracts_window.iterrows():
+        q = quotes.get(f"{exchange}:{c['tradingsymbol']}")
+        if not q:
+            continue
+        ltp, oi = q.get("last_price"), q.get("oi")
+        prev_close = (q.get("ohlc") or {}).get("close")
+        base_oi = prev_oi.get(int(c["instrument_token"]))
+        price_chg = _pct(ltp, prev_close)
+        oi_chg = (oi - base_oi) if (oi is not None and base_oi is not None) else None
+        oi_chg_pct = _pct(oi, base_oi)
+        if ltp is not None and oi is not None:
+            snapshots.record(c["instrument_token"], ltp, oi, now)
+        ref = snapshots.reference(c["instrument_token"], now)
+        i_price = _pct(ltp, ref[1]) if ref else None
+        i_oi_pct = _pct(oi, ref[2]) if ref else None
+        depth = q.get("depth") or {}
+        buy = depth.get("buy") or []
+        sell = depth.get("sell") or []
+        bid = buy[0].get("price") if buy else None
+        ask = sell[0].get("price") if sell else None
+        spread_pct = ((ask - bid) / ((ask + bid) / 2) * 100
+                      if _is_positive_number(bid) and _is_positive_number(ask) and ask >= bid else None)
+        quote_ts = q.get("timestamp") or q.get("last_trade_time")
+        quote_age_s = None
+        if quote_ts is not None:
+            try:
+                parsed_ts = pd.to_datetime(quote_ts, errors="coerce")
+                if not pd.isna(parsed_ts):
+                    parsed_dt = parsed_ts.to_pydatetime()
+                    if parsed_dt.tzinfo is None:
+                        parsed_dt = parsed_dt.replace(tzinfo=ZoneInfo("Asia/Kolkata"))
+                    quote_age_s = max(0.0, now - parsed_dt.timestamp()) if now > 10_000_000 else None
+            except Exception:
+                quote_age_s = None
+        valid_ltp = _is_positive_number(ltp)
+        valid_oi = oi is not None and _is_nonnegative_number(oi)
+        rows.append({
+            "strike": float(c["strike"]), "type": c["instrument_type"], "symbol": c["tradingsymbol"],
+            "token": int(c["instrument_token"]), "lot": int(c.get("lot_size") or 0),
+            "ltp": float(ltp) if valid_ltp else None, "oi": float(oi) if valid_oi else None,
+            "volume": q.get("volume"), "bid": bid, "ask": ask, "spread_pct": spread_pct,
+            "quote_timestamp": quote_ts, "quote_age_s": quote_age_s,
+            "quote_quality": "VALID" if valid_ltp and valid_oi else "INCOMPLETE",
+            "price_chg_pct": price_chg, "base_oi": base_oi, "oi_chg": oi_chg, "oi_chg_pct": oi_chg_pct,
+            "buildup": classify_buildup(price_chg, oi_chg_pct),
+            "i_price_chg_pct": i_price, "i_oi_chg_pct": i_oi_pct,
+            "i_oi_chg": (oi - ref[2]) if ref and oi is not None and ref[2] is not None else None,
+            "i_buildup": classify_buildup(i_price, i_oi_pct),
+            "moneyness": moneyness(float(c["strike"]), c["instrument_type"], atm, all_strikes),
+        })
+    return pd.DataFrame(rows)
+
+
+# ----------------------------------------------------------------------------------------------- analysis
+def pcr(chain):
+    """PCR for the DataFrame supplied. Use full_expiry_pcr for an entire expiry."""
+    if chain is None or chain.empty or not {"type", "oi"}.issubset(chain.columns):
+        return None
+    ce = pd.to_numeric(chain.loc[chain["type"] == "CE", "oi"], errors="coerce").sum(min_count=1)
+    pe = pd.to_numeric(chain.loc[chain["type"] == "PE", "oi"], errors="coerce").sum(min_count=1)
+    if pd.isna(ce) or pd.isna(pe) or ce <= 0:
+        return None
+    return float(pe / ce)
+
+
+def full_expiry_pcr(full_chain):
+    """Full-expiry PCR; caller must pass all available strikes for one expiry."""
+    return pcr(full_chain)
+
+
+def max_pain(chain):
+    """Max Pain for the supplied strike universe; pass the complete expiry chain."""
+    if chain is None or chain.empty or not {"strike", "type", "oi"}.issubset(chain.columns):
+        return None
+    work = chain[["strike", "type", "oi"]].copy()
+    work["strike"] = pd.to_numeric(work["strike"], errors="coerce")
+    work["oi"] = pd.to_numeric(work["oi"], errors="coerce")
+    work = work.dropna(subset=["strike"])
+    strikes = sorted(work["strike"].unique())
+    if not strikes:
+        return None
+    ce = work[work["type"] == "CE"].groupby("strike")["oi"].sum(min_count=1).fillna(0)
+    pe = work[work["type"] == "PE"].groupby("strike")["oi"].sum(min_count=1).fillna(0)
+    best, best_pain = None, None
+    for k in strikes:
+        call_pain = sum(max(k - strike, 0) * oi for strike, oi in ce.items())
+        put_pain = sum(max(strike - k, 0) * oi for strike, oi in pe.items())
+        pain = float(call_pain + put_pain)
+        if best_pain is None or pain < best_pain:
+            best, best_pain = k, pain
+    return float(best)
+
+
+def oi_concentration(chain, spot=None, top_n=5):
+    """Top CE/PE OI strikes and distance from spot; descriptive, not a support/resistance guarantee."""
+    result = {}
+    if chain is None or chain.empty:
+        return {"CE": [], "PE": []}
+    for opt_type in ("CE", "PE"):
+        sub = chain[chain["type"] == opt_type].copy()
+        if sub.empty:
+            result[opt_type] = []
+            continue
+        sub["oi"] = pd.to_numeric(sub["oi"], errors="coerce")
+        sub = sub.dropna(subset=["oi"]).sort_values("oi", ascending=False).head(top_n)
+        rows = []
+        for _, r in sub.iterrows():
+            strike = float(r["strike"])
+            rows.append({"strike": strike, "oi": float(r["oi"]),
+                         "oi_change": _safe_float(r.get("oi_chg")),
+                         "oi_change_pct": _safe_float(r.get("oi_chg_pct")),
+                         "distance_pct": ((strike - spot) / spot * 100) if _is_positive_number(spot) else None})
+        result[opt_type] = rows
+    return result
+
+
+def full_expiry_metrics(full_chain, spot=None):
+    """Full-expiry calculations. Do not pass an ATM-window-only DataFrame."""
+    return {"pcr": full_expiry_pcr(full_chain), "max_pain": max_pain(full_chain),
+            "oi_concentration": oi_concentration(full_chain, spot),
+            "contracts": int(len(full_chain)) if full_chain is not None else 0}
+
+
+def oi_walls(chain, spot):
+    """Resistance = highest CE OI at/above spot, support = highest PE OI at/below spot."""
+    ce = chain[(chain["type"] == "CE") & (chain["strike"] >= spot)].dropna(subset=["oi"])
+    pe = chain[(chain["type"] == "PE") & (chain["strike"] <= spot)].dropna(subset=["oi"])
+    res = float(ce.loc[ce["oi"].idxmax(), "strike"]) if len(ce) else None
+    sup = float(pe.loc[pe["oi"].idxmax(), "strike"]) if len(pe) else None
+    return sup, res
+
+
+def bias_score(chain, atm, step, col="buildup", oi_col="oi_chg"):
+    """OI-change weighted bullish(+1)/bearish(-1) score over ATM +/- BIAS_STRIKES. Returns (score, n_used)."""
+    lo, hi = atm - BIAS_STRIKES * step, atm + BIAS_STRIKES * step
+    near = chain[(chain["strike"] >= lo) & (chain["strike"] <= hi)]
+    num = den = 0.0
+    used = 0
+    for _, r in near.iterrows():
+        d = _DIRECTION.get((r["type"], r[col]))
+        w = r.get(oi_col)
+        if d is None or w is None or pd.isna(w):
+            continue
+        num += d * abs(w)
+        den += abs(w)
+        used += 1
+    return (num / den if den else None), used
+
+
+def _label(score):
+    if score is None:
+        return "n/a"
+    return "BULLISH" if score >= BIAS_THRESHOLD else "BEARISH" if score <= -BIAS_THRESHOLD else "NEUTRAL / RANGE"
+
+
+def _pick(chain, opt_type, strike):
+    r = chain[(chain["type"] == opt_type) & (chain["strike"] == strike)]
+    return None if r.empty else r.iloc[0]
+
+
+def _leg(action, row, why):
+    return {"Action": action, "Contract": row["symbol"], "Strike": row["strike"], "Moneyness": row["moneyness"],
+            "Premium": row["ltp"], "Lot size": row["lot"],
+            "Premium per lot": (row["ltp"] * row["lot"]) if row["ltp"] is not None else None, "Why": why}
+
+
+def analyze(chain, spot, spot_change_pct, atm, step, full_chain=None):
+    """Headline view + paper-research scenarios. Pass full_chain for expiry-wide metrics."""
+    day_score, day_n = bias_score(chain, atm, step, "buildup", "oi_chg")
+    int_score, int_n = bias_score(chain, atm, step, "i_buildup", "i_oi_chg")
+    score = int_score if int_score is not None else day_score
+    basis = "intraday (last ~10+ min)" if int_score is not None else "vs previous day"
+    metric_chain = full_chain if full_chain is not None and not full_chain.empty else chain
+    p = pcr(metric_chain)
+    wall_chain = metric_chain
+    if full_chain is not None and not full_chain.empty and spot:
+        band = spot * WALL_RANGE_PCT / 100
+        wall_chain = metric_chain[(metric_chain["strike"] >= spot - band) & (metric_chain["strike"] <= spot + band)]
+    sup, res = oi_walls(wall_chain, spot)
+    mp = max_pain(metric_chain)
+    direction = _label(score)
+
+    votes = []
+    if score is not None and direction != "NEUTRAL / RANGE":
+        votes.append(1 if score > 0 else -1)
+    if p is not None:
+        votes.append(1 if p >= 1.1 else -1 if p <= 0.9 else 0)
+    if spot_change_pct is not None:
+        votes.append(1 if spot_change_pct >= 0.15 else -1 if spot_change_pct <= -0.15 else 0)
+    lead = 1 if direction == "BULLISH" else -1 if direction == "BEARISH" else 0
+    agree = sum(1 for v in votes if lead and v == lead)
+    strength = "n/a" if not lead else "Strong" if agree >= 3 else "Moderate" if agree == 2 else "Weak"
+    quality = data_quality_report(chain, atm=atm, step=step)
+    used_count = int(int_n if int_score is not None else day_n)
+    evidence_quality = ("LOW" if quality["status"] == "INVALID" or used_count < 3 else
+                       "MEDIUM" if quality["status"] == "WARNING" or used_count < 6 else "HIGH")
+
+    ideas = []
+    ce_atm, pe_atm = _pick(chain, "CE", atm), _pick(chain, "PE", atm)
+    if direction == "BULLISH":
+        itm_ce = _pick(chain, "CE", atm - step)
+        if ce_atm is not None:
+            ideas.append(_leg("BUY CE", ce_atm, "Bullish OI build-up; ATM gives the best delta/premium balance"))
+        if itm_ce is not None:
+            ideas.append(_leg("BUY CE", itm_ce, "ITM-1 option: higher delta, less time-decay drag"))
+        wall = _pick(chain, "PE", sup) if sup is not None else None
+        if wall is not None:
+            ideas.append(_leg("SHORT PE", wall, "Put-writing at the highest-OI support wall (needs margin; risk is open-ended)"))
+    elif direction == "BEARISH":
+        itm_pe = _pick(chain, "PE", atm + step)
+        if pe_atm is not None:
+            ideas.append(_leg("BUY PE", pe_atm, "Bearish OI build-up; ATM gives the best delta/premium balance"))
+        if itm_pe is not None:
+            ideas.append(_leg("BUY PE", itm_pe, "ITM-1 option: higher delta, less time-decay drag"))
+        wall = _pick(chain, "CE", res) if res is not None else None
+        if wall is not None:
+            ideas.append(_leg("SHORT CE", wall, "Call-writing at the highest-OI resistance wall (needs margin; risk is open-ended)"))
+    return {"direction": direction, "strength": strength, "score": score, "basis": basis,
+            "day_score": day_score, "intraday_score": int_score, "pcr": p, "max_pain": mp,
+            "support": sup, "resistance": res, "ideas": ideas,
+            "oi_total_ce": float(metric_chain.loc[metric_chain["type"] == "CE", "oi"].fillna(0).sum()),
+            "oi_total_pe": float(metric_chain.loc[metric_chain["type"] == "PE", "oi"].fillna(0).sum()),
+            "pcr_scope": "FULL_EXPIRY" if full_chain is not None and not full_chain.empty else "SUPPLIED_CHAIN",
+            "oi_concentration": oi_concentration(metric_chain, spot),
+            "score_contracts_used": used_count, "evidence_quality": evidence_quality,
+            "data_quality": quality}
+
+
+def wide_view(chain):
+    """Redesigned CE | strike | PE view; tolerates legacy and upgraded chain schemas."""
+    cols = ["ltp", "bid", "ask", "spread_pct", "oi", "oi_chg", "oi_chg_pct",
+            "price_chg_pct", "buildup", "i_buildup", "moneyness", "volume",
+            "iv_pct", "delta", "gamma", "theta_per_day", "vega_per_iv_point", "quote_quality"]
+    if chain is None or chain.empty:
+        return pd.DataFrame(columns=["Strike"])
+    available = [c for c in cols if c in chain.columns]
+    ce = chain[chain["type"] == "CE"].set_index("strike")[available].add_prefix("CE ")
+    pe = chain[chain["type"] == "PE"].set_index("strike")[available].add_prefix("PE ")
+    return ce.join(pe, how="outer").sort_index().reset_index().rename(columns={"strike": "Strike"})
+
+
+# ----------------------------------------------------------------------------------------------- trade calls
+# Timed BUY-option calls built from the build-up view. PAPER / analysis only: nothing here sends an order.
+import json
+import os
+
+CALL_START = dt.time(9, 30)      # new calls only inside this window (IST)
+CALL_END = dt.time(15, 0)        # open calls are closed at this time
+CALL_MIN_STRENGTH = ("Moderate", "Strong")
+CALL_CONFIRM_S = 60              # all checks must keep passing this long before a call is issued (0 = immediately)
+CALL_COOLDOWN_S = 900            # gap between two calls on one index
+SL_PCT = 0.25                    # premium stop = entry x (1 - 25%)
+T1_R = 1.0                       # target 1 = entry + 1R (R = entry x SL_PCT); after T1 the stop moves to cost
+T2_R = 2.0                       # target 2 = entry + 2R
+MIN_INDEX_SL_PCT = 0.15          # index invalidation is kept at least this far (%) from spot
+EXPIRY_DAY_LAST_CALL = dt.time(13, 30)   # on the contract's expiry day no new BUY call after this time (theta decay)
+MAX_CALLS_PER_INDEX_DAY = 4      # daily cap per index
+PAUSE_AFTER_LOSSES = 2           # this many losing calls in a row on an index = no more new calls on it today
+STRIKE_PICK_ORDER = (0, 1, 2)    # ATM, then ITM-1, then ITM-2 when the nearer strike was already used today
+_OPEN = ("OPEN", "OPEN (T1 hit, SL at cost)")
+
+
+# ----------------------------------------------------------------------------------------------- momentum
+MOM_INTERVAL = "5minute"
+MOM_ROC_BARS = 3             # 3 x 5 min = the last 15 minutes
+MOM_MIN_ROC_PCT = 0.12       # index must have moved at least this % in those 15 minutes, in the call direction
+MOM_MAX_EXT_PCT = 0.50       # but not be stretched more than this % away from its EMA21 (do not chase)
+MOM_FAST, MOM_SLOW = 9, 21   # EMA periods on the 5-minute closes
+MOM_OR_BARS = 3              # opening range = first 15 minutes (9:15 - 9:30)
+MOM_CACHE_S = 60             # candles are re-fetched at most once a minute per index
+MOM_STALE_MIN = 15           # candles older than this are ignored
+MIN_ROOM_PCT = 0.25          # distance (% of spot) to the opposite OI wall needed for the move to run
+WALL_STRENGTHEN_PCT = 5.0    # the opposite wall's OI must not have grown more than this % in the last 10+ minutes
+SOFT_MIN = 2                 # of the 4 supporting checks (PCR, wall, other index, opening range) at least this many must pass
+
+
+def fetch_index_candles(kite, token, now, days=5, interval=MOM_INTERVAL):
+    """5-minute candles of the index (oldest first) from Kite. One historical call. Raises on API failure."""
+    start = dt.datetime.combine(now.date() - dt.timedelta(days=days), dt.time(9, 0))
+    end = dt.datetime.combine(now.date(), dt.time(15, 30))
+    return list(kite.historical_data(int(token), start, end, interval))
+
+
+def _ema(vals, n):
+    k = 2.0 / (n + 1)
+    e = vals[0]
+    out = [e]
+    for v in vals[1:]:
+        e = v * k + e * (1 - k)
+        out.append(e)
+    return out
+
+
+def momentum_view(candles, now):
+    """Index momentum from 5-minute candles. Returns a dict with direction BULLISH / BEARISH / NONE.
+    BULLISH needs: up at least MOM_MIN_ROC_PCT in the last 15 min, EMA9 above EMA21 and rising.  BEARISH mirrors it."""
+    rows = [c for c in (candles or []) if c.get("close") is not None]
+    if rows:     # the candle still forming repaints: use completed candles only
+        start = pd.to_datetime(rows[-1]["date"])
+        if start.tzinfo is not None:
+            start = start.tz_localize(None)
+        if (now.replace(tzinfo=None) - start.to_pydatetime()).total_seconds() < 300:
+            rows = rows[:-1]
+    need = MOM_SLOW + MOM_ROC_BARS + 1
+    out = {"direction": "NONE", "reason": None, "roc_pct": None, "ext_pct": None, "orb_break": None,
+           "orb_high": None, "orb_low": None, "last": None, "bars": len(rows)}
+    if len(rows) < need:
+        out["reason"] = f"only {len(rows)} five-minute candles from Kite (need {need})" if rows else "no candles from Kite"
+        return out
+    last_ts = pd.to_datetime(rows[-1]["date"])
+    if last_ts.tzinfo is not None:
+        last_ts = last_ts.tz_localize(None)
+    if (now.replace(tzinfo=None) - last_ts.to_pydatetime()).total_seconds() > MOM_STALE_MIN * 60:
+        out["reason"] = f"candles are stale (last one {last_ts:%d %b %H:%M})"
+        return out
+    closes = [float(c["close"]) for c in rows]
+    fast, slow = _ema(closes, MOM_FAST), _ema(closes, MOM_SLOW)
+    last = closes[-1]
+    roc = (last / closes[-1 - MOM_ROC_BARS] - 1) * 100
+    ext = (last / slow[-1] - 1) * 100
+    up_trend = fast[-1] > slow[-1] and fast[-1] > fast[-3]
+    dn_trend = fast[-1] < slow[-1] and fast[-1] < fast[-3]
+    today = [c for c in rows if pd.to_datetime(c["date"]).date() == now.date()]
+    if len(today) > MOM_OR_BARS:
+        first = today[:MOM_OR_BARS]
+        hi = max(float(c["high"]) for c in first if c.get("high") is not None)
+        lo = min(float(c["low"]) for c in first if c.get("low") is not None)
+        out.update(orb_high=hi, orb_low=lo, orb_break="above" if last > hi else "below" if last < lo else None)
+    out.update(roc_pct=roc, ext_pct=ext, last=last, ema_fast=fast[-1], ema_slow=slow[-1])
+    if roc >= MOM_MIN_ROC_PCT and up_trend:
+        out["direction"] = "BULLISH"
+    elif roc <= -MOM_MIN_ROC_PCT and dn_trend:
+        out["direction"] = "BEARISH"
+    else:
+        out["reason"] = f"15-min move {roc:+.2f}% (needs {MOM_MIN_ROC_PCT:.2f}% plus an EMA9/21 trend in the same direction)"
+    return out
+
+
+def _opt_row(chain, opt_type, strike):
+    if strike is None:
+        return None
+    r = chain[(chain["type"] == opt_type) & (chain["strike"] == strike)]
+    return None if r.empty else r.iloc[0]
+
+
+def _num(v):
+    return v is not None and not pd.isna(v)
+
+
+def research(view, chain, spot, atm, mom, peer_dir=None):
+    """The pre-call research: index momentum plus what the option chain says. Returns
+    {'direction', 'passed', 'checks': [{'label','ok','detail','hard'}], 'ok', 'total', 'waiting'}.
+    HARD checks must all pass; of the 4 SOFT checks at least SOFT_MIN must pass. Missing data counts as a fail."""
+    mom = mom or {}
+    d = mom.get("direction", "NONE")
+    checks = []
+
+    def add(label, ok, detail, hard=True):
+        checks.append({"label": label, "ok": bool(ok), "detail": detail, "hard": hard})
+
+    if d not in ("BULLISH", "BEARISH"):
+        add("Index momentum", False, mom.get("reason") or "no momentum data")
+        return {"direction": "NONE", "passed": False, "checks": checks, "ok": 0, "total": 1, "waiting": checks[0]["detail"]}
+    bull = d == "BULLISH"
+    ot = "CE" if bull else "PE"
+    roc, ext = mom["roc_pct"], mom["ext_pct"]
+    quality = data_quality_report(chain, QUOTE_STALE_S, atm=atm)
+    quality_ok = quality.get("status") == "VALID"
+    quality_detail = (f"{quality.get('scope', '')}: {quality.get('coverage_pct', 0):.1f}% valid; "
+                      f"{quality.get('stale_quotes', 0)} stale; "
+                      f"{quality.get('unknown_timestamps', 0)} timestamp unknown")
+    add("Market data quality", quality_ok, quality_detail, hard=True)
+    add("Index momentum", True, f"{roc:+.2f}% in the last 15 min")
+    add("Trend (EMA 9 / 21)", True, f"EMA9 {'above' if bull else 'below'} EMA21 and {'rising' if bull else 'falling'}")
+    add("Not chasing", (ext <= MOM_MAX_EXT_PCT) if bull else (ext >= -MOM_MAX_EXT_PCT),
+        f"{abs(ext):.2f}% from EMA21 (limit {MOM_MAX_EXT_PCT:.2f}%)")
+    add("OI build-up agrees", view.get("direction") == d and view.get("strength") in CALL_MIN_STRENGTH,
+        f"OI view {view.get('direction')} / {view.get('strength')}")
+    row = _opt_row(chain, ot, atm)
+    prem, src = None, ""
+    if row is not None:
+        prem, src = row.get("i_price_chg_pct"), "in the last 10+ min"
+        if not _num(prem):
+            prem, src = row.get("price_chg_pct"), "vs previous close"
+    add("Option premium rising", _num(prem) and prem > 0,
+        f"ATM {ot} {prem:+.1f}% {src}" if _num(prem) else "no premium data")
+    spread = None if row is None else row.get("spread_pct")
+    add("Tight bid-ask spread", _num(spread) and spread <= MAX_SPREAD_PCT,
+        f"ATM {ot} spread {spread:.2f}% (limit {MAX_SPREAD_PCT:.1f}%)" if _num(spread) else "no bid/ask depth from Kite")
+    wall = view.get("resistance") if bull else view.get("support")
+    if wall is None:
+        add("Room to run", False, "OI wall unavailable; cannot validate room", hard=True)
+    else:
+        room = ((wall - spot) if bull else (spot - wall)) / spot * 100
+        add("Room to run", room >= MIN_ROOM_PCT, f"{room:.2f}% to the {wall:,.0f} OI wall (needs {MIN_ROOM_PCT:.2f}%)")
+    p = view.get("pcr")
+    add("PCR agrees", _num(p) and (p >= 1.0 if bull else p <= 1.0), "no PCR" if not _num(p) else f"PCR {p:.2f}", hard=False)
+    wrow = _opt_row(chain, "CE" if bull else "PE", wall)
+    wchg = None if wrow is None else wrow.get("i_oi_chg_pct")
+    add("Opposite wall not growing", _num(wchg) and wchg < WALL_STRENGTHEN_PCT,
+        f"{wall:,.0f} OI {wchg:+.1f}% in the last 10+ min" if _num(wchg) else "no 10-minute OI history yet", hard=False)
+    add("Other index agrees", peer_dir == d, f"other index: {peer_dir or 'not scanned'}", hard=False)
+    brk = mom.get("orb_break")
+    add("Opening range break", brk == ("above" if bull else "below"),
+        f"{index_word(brk)} the 9:15-9:30 range", hard=False)
+    hard_ok = all(c["ok"] for c in checks if c["hard"])
+    soft_ok = sum(1 for c in checks if not c["hard"] and c["ok"])
+    passed = hard_ok and soft_ok >= SOFT_MIN
+    failed_hard = [c for c in checks if c["hard"] and not c["ok"]]
+    waiting = (f"{failed_hard[0]['label']}: {failed_hard[0]['detail']}" if failed_hard
+               else "" if passed else f"only {soft_ok} of 4 supporting checks (need {SOFT_MIN})")
+    return {"direction": d, "passed": passed, "checks": checks, "ok": sum(1 for c in checks if c["ok"]),
+            "total": len(checks), "waiting": waiting}
+
+
+def index_word(brk):
+    return {"above": "price is above", "below": "price is below"}.get(brk, "price is inside")
+
+
+def in_call_window(now):
+    t = now.time().replace(tzinfo=None)
+    return now.weekday() < 5 and CALL_START <= t <= CALL_END
+
+
+def _index_invalidation(direction, spot, support, resistance):
+    """Spot level that cancels the idea: the opposite OI wall, but never closer than MIN_INDEX_SL_PCT."""
+    gap = spot * MIN_INDEX_SL_PCT / 100
+    if direction == "BEARISH":
+        lvl = resistance if resistance is not None and resistance > spot + gap else spot + gap
+    else:
+        lvl = support if support is not None and support < spot - gap else spot - gap
+    return float(lvl)
+
+
+class SignalBook:
+    """Trade calls with history. Rules: 9:30-15:00 only, one open call per index, a strike is never called twice
+    on the same day (same index + expiry), every call carries entry / stop / targets / exit rules.
+    History is kept in a JSON file so it survives page reloads."""
+
+    def __init__(self, path=None, estimated_cost_per_lot=None, slippage_per_unit=None):
+        self.path = path
+        # estimated_cost_per_lot=None -> the statutory charge model (trade_charges); a number -> that flat rupee amount per lot
+        self.estimated_cost_per_lot = None if estimated_cost_per_lot is None else max(0.0, float(estimated_cost_per_lot))
+        self.slippage_per_unit = DEFAULT_SLIPPAGE_PER_UNIT if slippage_per_unit is None else max(0.0, float(slippage_per_unit))
+        self.signals = []
+        self._pending = {}           # index -> (direction, first_seen_ts)
+        self._last_call_ts = {}      # index -> ts
+        self.last_research = {}      # index -> latest research() result (for the screen)
+        if path and os.path.exists(path):
+            try:
+                with open(path, "r", encoding="utf-8") as f:
+                    self.signals = json.load(f)
+            except Exception:
+                self.signals = []
+        self._restore_state()
+
+    def _restore_state(self):
+        """After a restart, rebuild the cooldown clock from the saved history so a restart cannot skip the cooldown."""
+        for s in self.signals:
+            try:
+                ts = dt.datetime.fromisoformat(f"{s['date']} {s['time']}").replace(tzinfo=IST).timestamp()
+            except Exception:
+                continue
+            self._last_call_ts[s["index"]] = max(self._last_call_ts.get(s["index"], 0.0), ts)
+
+    # ---- persistence
+    def _save(self):
+        if not self.path:
+            return
+        try:
+            with open(self.path, "w", encoding="utf-8") as f:
+                json.dump(self.signals[-1000:], f, indent=1, default=str)
+        except Exception:
+            pass
+        try:   # CSV mirror, opens directly in Excel
+            pd.DataFrame(self.signals[-1000:]).drop(columns=["checks"], errors="ignore").to_csv(
+                os.path.splitext(self.path)[0] + ".csv", index=False)
+        except Exception:
+            pass
+
+    # ---- queries
+    def used_strikes(self, day, index, expiry):
+        return {s["strike"] for s in self.signals
+                if s["date"] == str(day) and s["index"] == index and s["expiry"] == str(expiry)}
+
+    def open_calls(self, index=None):
+        return [s for s in self.signals if s["status"] in _OPEN and (index is None or s["index"] == index)]
+
+    def history(self, day=None, index=None, opt_type=None):
+        rows = [s for s in self.signals if (day is None or s["date"] == str(day)) and (index is None or s["index"] == index)
+                and (opt_type is None or s["type"] == opt_type)]
+        return pd.DataFrame(rows[::-1])
+
+    def breakdown(self, day=None):
+        """Calls, wins and net P&L per lot for each index and option type (closed calls only)."""
+        rows = [s for s in self.signals if (day is None or s["date"] == str(day)) and s["status"] not in _OPEN
+                and s.get("pnl_per_lot") is not None]
+        out = []
+        for index in CALL_INDICES:
+            for t in ("CE", "PE"):
+                sub = [s["pnl_per_lot"] for s in rows if s["index"] == index and s["type"] == t]
+                out.append({"Index": index, "Type": t, "Closed": len(sub), "Wins": sum(1 for x in sub if x > 0),
+                            "Net P&L per lot": float(sum(sub))})
+        return pd.DataFrame(out)
+
+    def _blocked(self, index, expiry, now):
+        """Risk controls. Returns a reason string when no new call is allowed on this index right now, else None."""
+        if expiry == now.date() and now.time().replace(tzinfo=None) > EXPIRY_DAY_LAST_CALL:
+            return f"expiry day: no new calls after {EXPIRY_DAY_LAST_CALL:%H:%M}"
+        today = [s for s in self.signals if s["date"] == str(now.date()) and s["index"] == index]
+        if len(today) >= MAX_CALLS_PER_INDEX_DAY:
+            return f"daily cap of {MAX_CALLS_PER_INDEX_DAY} calls reached"
+        closed = [s for s in today if s["status"] not in _OPEN]
+        last = closed[-PAUSE_AFTER_LOSSES:]
+        if len(last) == PAUSE_AFTER_LOSSES and all((s.get("pnl_per_lot") or 0) < 0 for s in last):
+            return f"paused after {PAUSE_AFTER_LOSSES} losing calls in a row"
+        return None
+
+    def stats(self, day=None):
+        rows = [s for s in self.signals if (day is None or s["date"] == str(day)) and s["status"] not in _OPEN]
+        pnl = [s["pnl_per_lot"] for s in rows if s.get("pnl_per_lot") is not None]
+        wins = sum(1 for p in pnl if p > 0)
+        return {"closed": len(pnl), "wins": wins, "pnl_per_lot": float(sum(pnl)),
+                "open": len(self.open_calls())}
+
+    # ---- issuing a call
+    def maybe_issue(self, index, expiry, view, chain, spot, atm, step, now, mom=None, peer_dir=None):
+        """Returns the new call dict, or None. Call after analyze(). `mom` is momentum_view() of the index and
+        `peer_dir` the momentum direction of the other index. A call needs the whole research() to pass."""
+        ts = now.timestamp()
+        res = research(view, chain, spot, atm, mom, peer_dir)
+        self.last_research[index] = dict(res, time=f"{now:%H:%M:%S}")
+        direction = res["direction"]
+        if not res["passed"]:
+            self._pending.pop(index, None)
+            return None
+        seen = self._pending.get(index)
+        if not seen or seen[0] != direction:
             self._pending[index] = (direction, ts)
             seen = self._pending[index]
         if not in_call_window(now) or self.open_calls(index):
@@ -54,7 +1054,13 @@
         if price is not None:
             gross = (float(price) - sig["entry"]) * sig["lot"]
             slippage_cost = self.slippage_per_unit * sig["lot"] * 2
-            estimated_cost = self.estimated_cost_per_lot + slippage_cost
+            if self.estimated_cost_per_lot is None:
+                exch = INDEX_CONFIG.get(sig.get("index"), {}).get("exchange", "NFO")
+                charges = trade_charges(sig["entry"], price, sig["lot"], exch)
+            else:
+                charges = self.estimated_cost_per_lot
+            estimated_cost = charges + slippage_cost
+            sig["charges_per_lot"], sig["slippage_per_lot"] = round(charges, 2), round(slippage_cost, 2)
             sig["pnl_gross_per_lot"] = round(gross, 2)
             sig["estimated_cost_per_lot"] = round(estimated_cost, 2)
             sig["pnl_net_per_lot"] = round(gross - estimated_cost, 2)
@@ -101,7 +1107,7 @@
 
 
 # ----------------------------------------------------------------------------------------------- module contract
-MODULE_VERSION = "2.0.0"
+MODULE_VERSION = "2.1.0"
 PAPER_ONLY = True
 ORDER_EXECUTION_ENABLED = False
 
