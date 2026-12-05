@@ -5030,6 +5030,10 @@ def _oc_scan_index(kite, index, state, now_ist):
     full = _oc_full_chain(kite, index, expiry, contracts, state, atm, now_ist)
     view = oc.analyze(chain, spot, spot_q["change_pct"], atm, cfg["step"], full_chain=full)
     mom = _oc_momentum(kite, index, spot_q.get("token"), state, now_ist)
+    try:
+        _oc_greek_update(state, index, chain, spot, atm, cfg["step"], expiry, mom, now_ist)
+    except Exception as e:
+        state.setdefault("greek_err", {})[index] = f"{type(e).__name__}: {str(e)[:100]}"
     chain = _merge_chain(chain, full)                 # research and exits see the window AND the walls outside it
     res = {"chain": chain, "view": view, "mom": mom, "spot": spot, "atm": atm, "expiry": expiry, "time": now_ist}
     state["scan"][index] = res
@@ -5060,6 +5064,170 @@ def _oc_run_calls(kite_mgr, state, book, now_ist):
         book.update(index, res["chain"], res["spot"], res["view"], now_ist, res.get("mom"))
         book.maybe_issue(index, res["expiry"], res["view"], res["chain"], res["spot"], res["atm"],
                          oc.INDEX_CONFIG[index]["step"], now_ist, res.get("mom"), peer)
+
+
+# ----------------------------------------------------------------------------------------------- Greek alerts, Fibonacci 0.50, notifications
+def _oc_index_candles(kite, index, state, now_ist):
+    """5-minute candles of an index (NIFTY / SENSEX / BANKNIFTY), cached for MOM_CACHE_S seconds and shared with the momentum
+    scan. Returns (candles, error_text_or_None). The index token is looked up once."""
+    cache = state.setdefault("mom_cache", {})
+    hit = cache.get(index)
+    if hit and time.time() - hit[0] <= oc.MOM_CACHE_S:
+        return hit[1], hit[2]
+    try:
+        tokens = state.setdefault("idx_token", {})
+        if not tokens.get(index):
+            _oc_quote_gap(state)
+            tokens[index] = oc.fetch_spot(kite, index).get("token")
+        if not tokens.get(index):
+            raise RuntimeError("Kite sent no instrument token for the index")
+        hit = (time.time(), oc.fetch_index_candles(kite, tokens[index], now_ist), None)
+    except Exception as e:
+        hit = (time.time(), [], f"{type(e).__name__}: {str(e)[:100]}")
+    cache[index] = hit
+    return hit[1], hit[2]
+
+
+def _oc_greek_update(state, index, chain, spot, atm, step, expiry, mom, now_ist):
+    """Record the Greeks of ATM +/- GREEK_STRIKES and look for strikes whose |delta| and gamma are both rising.
+    New alerts are queued for a toast; the full list is kept in state['greek'][index] for the table."""
+    tracker = state.setdefault("greek_tracker", oc.GreekAlertTracker())
+    core = chain[(chain["strike"] - atm).abs() <= oc.GREEK_STRIKES * step + 1e-9]
+    if core.empty:
+        return
+    met = oc.add_option_metrics(core, spot, expiry, now_ist)
+    ts = time.time()
+    tracker.record(met, spot, ts)
+    alerts = tracker.scan(met, spot, ts, index, atm, step, expiry, mom)
+    state.setdefault("greek", {})[index] = {"alerts": alerts, "time": now_ist, "expiry": expiry}
+    state.setdefault("greek_err", {}).pop(index, None)
+    for a in alerts:
+        if a["is_new"]:
+            state.setdefault("notify", []).append(("⚡", a["why"]))
+
+
+def _oc_fib_refresh(kite, state, now_ist, force=False):
+    """Fibonacci 0.50 status of all three indices from their closed 5-minute candles. Runs in market hours (candles are cached
+    60 s, so about one Kite historical call per index per minute); outside market hours only when `force` (the panel is open)."""
+    fib = state.setdefault("fib", {})
+    if not (force or (now_ist.weekday() < 5 and market_open())):
+        return fib
+    errs, seen = state.setdefault("fib_err", {}), state.setdefault("fib_seen", set())
+    for index in oc.INDEX_CONFIG:
+        try:
+            candles, err = _oc_index_candles(kite, index, state, now_ist)
+        except Exception as e:
+            errs[index] = f"{type(e).__name__}: {str(e)[:100]}"
+            continue
+        errs.pop(index, None)
+        if err:
+            errs[index] = err
+        levels = {}
+        sv = (state.get("scan", {}).get(index) or {}).get("view") or {}
+        if sv.get("support"):
+            levels["OI support"] = sv["support"]
+        if sv.get("resistance"):
+            levels["OI resistance"] = sv["resistance"]
+        view = oc.fib_reversal_view(candles, now_ist, levels or None)
+        fib[index] = view
+        if view["status"] == "REVERSAL":
+            key = (str(now_ist.date()), index, view["reversal_time"])
+            if key not in seen:
+                seen.add(key)
+                arrow = "▲" if view["signal"] == "BULLISH" else "▼"
+                state.setdefault("notify", []).append(
+                    ("🧭", f"{index} Fib 0.50 {arrow} {view['signal']} reversal ({view['trend']} leg, 0.50 = {view['fib_50']:,.1f}): "
+                           f"consider {view['option_type']} side, 1 lot"))
+    return fib
+
+
+def _flush_notifications(state, limit=3):
+    queue = state.get("notify") or []
+    state["notify"] = []
+    for icon, msg in queue[:limit]:
+        st.toast(msg, icon=icon)
+    if len(queue) > limit:
+        st.toast(f"{len(queue) - limit} more alert(s): see the Option Chain tab", icon="🔔")
+
+
+def _render_greek_alerts(state, now_ist):
+    st.markdown("### ⚡ Delta / Gamma rising strikes")
+    rows = []
+    for index, g in (state.get("greek") or {}).items():
+        if (now_ist - g["time"]).total_seconds() > 120:
+            continue
+        for a in g["alerts"]:
+            p = a["plan"]
+            rows.append({"": "NEW" if a["is_new"] else "", "Index": index, "Strike": a["strike"], "Side": a["type"],
+                         "Zone": a["moneyness"], "|Δ| now": abs(a["delta"]), "Δ chg": a["delta_change"],
+                         "Γ chg %": a["gamma_change_pct"], "Premium": a["ltp"], "Prem chg %": a["premium_change_pct"],
+                         "Mins": a["minutes"], "Momentum": {True: "agrees", False: "against", None: "-"}[a["momentum_agrees"]],
+                         "SL": p["sl"], "T1": p["t1"], "T2": p["t2"], "1 lot cost": p["cost_1lot"], "1 lot risk": p["risk_1lot"]})
+    errs = state.get("greek_err") or {}
+    if errs:
+        st.caption("Greek scan error: " + "; ".join(f"{i}: {m}" for i, m in errs.items()))
+    if rows:
+        df = pd.DataFrame(rows)
+        st.dataframe(df.style.format({"Strike": "{:,.0f}", "|Δ| now": "{:.2f}", "Δ chg": "{:+.2f}", "Γ chg %": "{:+.0f}",
+                                      "Premium": "{:,.2f}", "Prem chg %": "{:+.1f}", "Mins": "{:.0f}", "SL": "{:,.2f}",
+                                      "T1": "{:,.2f}", "T2": "{:,.2f}", "1 lot cost": "{:,.0f}", "1 lot risk": "{:,.0f}"}, na_rep="-"),
+                     hide_index=True, width="stretch")
+        st.caption("CE rising = bullish side, PE rising = bearish side. Every figure is for ONE lot: cost = premium x lot size, risk = "
+                   f"{oc.SL_PCT:.0%} stop on the premium. Analysis only, no order is placed.")
+        return
+    tracker = state.get("greek_tracker")
+    warm = max((time.time() - s[0][0] for s in tracker.snaps.values() if s), default=0.0) if tracker else 0.0
+    if not (now_ist.weekday() < 5 and market_open()):
+        st.caption("Greek alerts are computed in market hours only.")
+    elif warm < oc.GREEK_REF_MIN_AGE_S:
+        st.caption(f"Collecting Greek snapshots: alerts start after about {oc.GREEK_REF_MIN_AGE_S // 60} minutes (so far {warm / 60:.0f}).")
+    else:
+        st.caption(f"No strike has |delta| up by {oc.GREEK_DELTA_RISE:.2f} and gamma up by {oc.GREEK_GAMMA_RISE_PCT:.0f}% over the last "
+                   f"{oc.GREEK_REF_MIN_AGE_S // 60}+ minutes (NIFTY and SENSEX nearest expiry, ATM ±{oc.GREEK_STRIKES} strikes).")
+
+
+def _render_fib_panel(state, kite, now_ist, disp_index, chain_all, atm):
+    st.markdown("### 🧭 Fibonacci 0.50 reversal · 5-minute closed candles")
+    fib = _oc_fib_refresh(kite, state, now_ist, force=True)
+    errs = state.get("fib_err") or {}
+    cols = st.columns(len(oc.INDEX_CONFIG))
+    for col, index in zip(cols, oc.INDEX_CONFIG):
+        v = fib.get(index)
+        if not v:
+            col.markdown(f"<div class='oc-box'><div class='t'>{index}</div><div class='m'>no data yet</div></div>", unsafe_allow_html=True)
+            continue
+        status = v["status"]
+        head = {"REVERSAL": "▲ BULLISH REVERSAL" if v.get("signal") == "BULLISH" else "▼ BEARISH REVERSAL"}.get(status, status)
+        cls = ({"BULLISH": "up", "BEARISH": "dn"}.get(v.get("signal"), "") if status == "REVERSAL"
+               else "blue" if status in ("TOUCHED", "APPROACHING") else "")
+        lines = []
+        if "support" in v:
+            lines.append(f"{v['trend']} leg · support {v['support']:,.1f} · resistance {v['resistance']:,.1f}")
+            lines.append(f"0.382 {v['fib_382']:,.1f} · <b>0.50 {v['fib_50']:,.1f}</b> · 0.618 {v['fib_618']:,.1f}")
+        if "last" in v and "dist_to_50_pct" in v:
+            lines.append(f"last close {v['last']:,.1f} ({v['dist_to_50_pct']:+.2f}% from 0.50) · candle {v['candle_time']}")
+        if v.get("reason"):
+            lines.append(html.escape(str(v["reason"])))
+        if v.get("confluence"):
+            lines.append("confluence: " + ", ".join(f"{c['name']} ({c['near']})" for c in v["confluence"]))
+        if errs.get(index):
+            lines.append("<span style='color:#f87171'>" + html.escape(errs[index]) + "</span>")
+        plan_html = ""
+        if status == "REVERSAL":
+            scan = state.get("scan", {}).get(index)
+            chain, p_atm = (scan["chain"], scan["atm"]) if scan else (chain_all, atm) if index == disp_index else (None, None)
+            plan = oc.fib_call_plan(v, chain, p_atm) if chain is not None else None
+            if plan:
+                plan_html = (f"<div style='margin-top:6px'><b>BUY {plan['symbol']}</b> · entry {plan['entry']:.2f} · SL {plan['sl']:.2f} · "
+                             f"T1 {plan['t1']:.2f} · T2 {plan['t2']:.2f}<br>1 lot ({plan['lot']}): cost ₹{plan['cost_1lot']:,.0f} · "
+                             f"risk to SL ₹{plan['risk_1lot']:,.0f}</div>")
+            else:
+                plan_html = f"<div style='margin-top:6px'>Select {index} in the Index box to see the {v['option_type']} option and its 1-lot plan.</div>"
+        col.markdown(f"<div class='oc-box {cls}'><div class='t'>{index}</div><div class='h'>{head}</div>"
+                     f"<div class='m'>{'<br>'.join(lines)}</div>{plan_html}</div>", unsafe_allow_html=True)
+    st.caption(f"Swing = highest high / lowest low of the last {oc.FIB_WINDOW_BARS} closed 5-min candles (support / resistance). A reversal is a closed "
+               f"candle that touches the 0.50 retracement and closes back on the trend side; a pullback past {oc.FIB_MAX_DEPTH} is rejected. "
+               f"A reversal stays live for {oc.FIB_ACTIVE_BARS * 5} minutes. Analysis only: nothing is ordered and the call book is not touched.")
 
 
 # ----------------------------------------------------------------------------------------------- small html helpers
@@ -5533,6 +5701,49 @@ def _render_more_analytics(window, full, view, spot, atm, step, expiry, now_ist,
         st.caption(f"IV / Greeks unavailable: {type(e).__name__}: {str(e)[:100]}")
 
 
+def _render_chain_panel(chain_all, shown, atm, spot, bcol, intraday, n_prev, step, index, full_chain, view, expiry, now_ist, state):
+    """Compact chain plus the full table, OI chart and analytics. Shown only after the Option Chain button is clicked."""
+    st.markdown(_chain_html(shown, atm, spot, bcol), unsafe_allow_html=True)
+    st.caption("Green side = calls, red side = puts, brighter = in the money. Build-up: Long Build-up and Short Covering are "
+               "buying pressure on that option, Short Build-up and Long Unwinding are selling pressure. "
+               f"Updated {now_ist:%H:%M:%S} IST.")
+
+    with st.expander("More: full chain, open interest and build-up counts"):
+        full = chain_all[(chain_all["strike"] >= atm - n_prev * step) & (chain_all["strike"] <= atm + n_prev * step)]
+        wide = oc.wide_view(full)
+        pick = {"CE LTP": "CE ltp", "CE OI": "CE oi", "CE OI chg": "CE oi_chg", "CE Build-up": f"CE {bcol}",
+                "Strike": "Strike", "PE Build-up": f"PE {bcol}", "PE OI chg": "PE oi_chg", "PE OI": "PE oi", "PE LTP": "PE ltp"}
+        if intraday:
+            wide["CE oi_chg"] = full[full["type"] == "CE"].set_index("strike")["i_oi_chg"].reindex(wide["Strike"]).values
+            wide["PE oi_chg"] = full[full["type"] == "PE"].set_index("strike")["i_oi_chg"].reindex(wide["Strike"]).values
+        table = pd.DataFrame({k: wide[v] for k, v in pick.items()})
+        for col in ("CE OI", "PE OI", "CE OI chg", "PE OI chg"):
+            table[col] = pd.to_numeric(table[col], errors="coerce").round(0)
+
+        def paint(row):
+            styles = [""] * len(row)
+            for i, name in enumerate(table.columns):
+                if "Build-up" in name and row[name] in _BUILD_TONE:
+                    styles[i] = f"color:{_BUILD_TONE[row[name]]};font-weight:600"
+                if name == "Strike":
+                    styles[i] = "font-weight:700;background:#1d2a3d" + (";color:#60a5fa" if row[name] == atm else "")
+            return styles
+        st.dataframe(table.style.apply(paint, axis=1).format(
+            {c: "{:,.0f}" for c in ("CE OI", "PE OI", "CE OI chg", "PE OI chg", "Strike")} | {"CE LTP": "{:.2f}", "PE LTP": "{:.2f}"},
+            na_rep="-"), hide_index=True, width="stretch", height=min(60 + 36 * len(table), 560))
+        ce = full[full["type"] == "CE"].set_index("strike")["oi"].fillna(0)
+        pe = full[full["type"] == "PE"].set_index("strike")["oi"].fillna(0)
+        fig = go.Figure([go.Bar(x=pe.index, y=pe.values, name="PE OI", marker_color="#22c55e"),
+                         go.Bar(x=ce.index, y=ce.values, name="CE OI", marker_color="#ef4444")])
+        fig.update_layout(barmode="group", height=260, margin=dict(l=40, r=10, t=10, b=30), paper_bgcolor="#10141b",
+                          plot_bgcolor="#10141b", font=dict(color="#93a0b4", size=11),
+                          legend=dict(orientation="h", y=1.12), yaxis=dict(gridcolor="#222a36"), xaxis=dict(type="category"))
+        st.plotly_chart(fig, theme=None, config={"displayModeBar": False}, key=f"oc_chart_{index}")
+        st.caption(f"OI chg is {'since the earlier snapshot' if intraday else 'vs previous close'}. "
+                   "BUY ideas risk the premium paid; this app does not place orders.")
+        _render_more_analytics(chain_all, full_chain, view, spot, atm, step, expiry, now_ist, state, index)
+
+
 # ----------------------------------------------------------------------------------------------- the tab
 def render_option_chain_tab(kite_mgr):
     st.markdown(OC_CSS, unsafe_allow_html=True)
@@ -5542,6 +5753,8 @@ def render_option_chain_tab(kite_mgr):
     state = _oc_state()
     state.setdefault("book", oc.SignalBook(OC_SIGNAL_FILE))
     _oc_run_calls(kite_mgr, state, state["book"], now_indian())      # NIFTY and SENSEX, whichever index is displayed
+    _oc_fib_refresh(kite_mgr.kite, state, now_indian())                 # Fib 0.50 status of all three indices
+    _flush_notifications(state)
     c1, c2, c3 = st.columns([1, 1, 1.4])
     index = c1.selectbox("Index", list(oc.INDEX_CONFIG), key="oc_index")
     basis = c3.radio("Build-up basis", ["Intraday", "Vs previous day"], horizontal=True, key="oc_basis",
@@ -5609,6 +5822,12 @@ def render_option_chain_tab(kite_mgr):
     intraday = (basis == "Intraday") and have_int
     bcol = "i_buildup" if intraday else "buildup"
     mom = (state.get("scan", {}).get(index) or {}).get("mom")
+    if index not in oc.CALL_INDICES and now_ist.weekday() < 5 and market_open():      # BANKNIFTY is not scanned in the background
+        try:
+            _oc_greek_update(state, index, chain_all, spot, atm, cfg["step"], expiry, mom, now_ist)
+            _flush_notifications(state)
+        except Exception as e:
+            state.setdefault("greek_err", {})[index] = f"{type(e).__name__}: {str(e)[:100]}"
     shown = chain_all[(chain_all["strike"] >= atm - n_show * cfg["step"]) & (chain_all["strike"] <= atm + n_show * cfg["step"])]
 
     # ---- banner and cards
@@ -5637,71 +5856,34 @@ def render_option_chain_tab(kite_mgr):
     if basis == "Intraday" and not have_int:
         st.caption("Intraday build-up needs about 10 minutes of snapshots. Showing the previous-day basis until then.")
 
-    # ---- compact chain
-    st.markdown(_chain_html(shown, atm, spot, bcol), unsafe_allow_html=True)
-    st.caption("Green side = calls, red side = puts, brighter = in the money. Build-up: Long Build-up and Short Covering are "
-               "buying pressure on that option, Short Build-up and Long Unwinding are selling pressure. "
-               f"Updated {now_ist:%H:%M:%S} IST.")
-
-    # ---- momentum calls
+    # ---- Delta / Gamma alerts and momentum calls (always visible: they are what needs attention)
+    _render_greek_alerts(state, now_ist)
     _render_calls(book, state, now_ist)
 
-    # ---- hedge and calendar: shown only after a click
+    # ---- everything else sits behind a button
     st.markdown("---")
-    b1, b2, b3 = st.columns([1, 1, 4])
     panel = state.get("panel")
-    if b1.button("🛡️ Hedge", key="oc_btn_hedge", type="primary" if panel == "hedge" else "secondary", width="stretch"):
-        state["panel"] = panel = None if panel == "hedge" else "hedge"
-    if b2.button("📅 Calendar", key="oc_btn_cal", type="primary" if panel == "calendar" else "secondary", width="stretch"):
-        state["panel"] = panel = None if panel == "calendar" else "calendar"
-    b3.caption("Click a button to open it, click again to close. Nothing is ordered; Kite is asked for prices only while a panel is open.")
-    if panel in ("hedge", "calendar"):
-        try:
+    fib_live = sum(1 for v in (state.get("fib") or {}).values() if v.get("status") == "REVERSAL")
+    buttons = [("chain", "🔗 Option Chain"), ("fib", "🧭 Fib 0.50" + (f" · {fib_live} live" if fib_live else "")),
+               ("hedge", "🛡️ Hedge"), ("calendar", "📅 Calendar")]
+    for col, (key, label) in zip(st.columns(4), buttons):
+        if col.button(label, key=f"oc_btn_{key}", type="primary" if panel == key else "secondary", width="stretch"):
+            state["panel"] = panel = None if panel == key else key
+    st.caption("Click a button to open it, click again to close. Nothing is ordered; Kite is asked for extra prices only while the Hedge or Calendar panel is open.")
+    try:
+        if panel == "chain":
+            _render_chain_panel(chain_all, shown, atm, spot, bcol, intraday, n_prev, cfg["step"], index, full_chain, view, expiry, now_ist, state)
+        elif panel == "fib":
+            _render_fib_panel(state, kite, now_ist, index, chain_all, atm)
+        elif panel in ("hedge", "calendar"):
             (_render_hedge if panel == "hedge" else _render_calendar)(state, kite, index, chain_all, spot, atm, cfg["step"], view,
                                                                       expiry, contracts, expiries, now_ist)
-        except Exception as e:
-            st.warning(f"This panel could not be built: {type(e).__name__}: {str(e)[:150]}")
+    except Exception as e:
+        st.warning(f"This panel could not be built: {type(e).__name__}: {str(e)[:150]}")
 
     # ---- history
     st.markdown("---")
     _render_call_history(book, now_ist)
-
-    # ---- everything else
-    with st.expander("More: full chain, open interest and build-up counts"):
-        full = chain_all[(chain_all["strike"] >= atm - n_prev * cfg["step"]) & (chain_all["strike"] <= atm + n_prev * cfg["step"])]
-        wide = oc.wide_view(full)
-        pick = {"CE LTP": "CE ltp", "CE OI": "CE oi", "CE OI chg": "CE oi_chg", "CE Build-up": f"CE {bcol}",
-                "Strike": "Strike", "PE Build-up": f"PE {bcol}", "PE OI chg": "PE oi_chg", "PE OI": "PE oi", "PE LTP": "PE ltp"}
-        if intraday:
-            wide["CE oi_chg"] = full[full["type"] == "CE"].set_index("strike")["i_oi_chg"].reindex(wide["Strike"]).values
-            wide["PE oi_chg"] = full[full["type"] == "PE"].set_index("strike")["i_oi_chg"].reindex(wide["Strike"]).values
-        table = pd.DataFrame({k: wide[v] for k, v in pick.items()})
-        for col in ("CE OI", "PE OI", "CE OI chg", "PE OI chg"):
-            table[col] = pd.to_numeric(table[col], errors="coerce").round(0)
-
-        def paint(row):
-            styles = [""] * len(row)
-            for i, name in enumerate(table.columns):
-                if "Build-up" in name and row[name] in _BUILD_TONE:
-                    styles[i] = f"color:{_BUILD_TONE[row[name]]};font-weight:600"
-                if name == "Strike":
-                    styles[i] = "font-weight:700;background:#1d2a3d" + (";color:#60a5fa" if row[name] == atm else "")
-            return styles
-        st.dataframe(table.style.apply(paint, axis=1).format(
-            {c: "{:,.0f}" for c in ("CE OI", "PE OI", "CE OI chg", "PE OI chg", "Strike")} | {"CE LTP": "{:.2f}", "PE LTP": "{:.2f}"},
-            na_rep="-"), hide_index=True, width="stretch", height=min(60 + 36 * len(table), 560))
-        ce = full[full["type"] == "CE"].set_index("strike")["oi"].fillna(0)
-        pe = full[full["type"] == "PE"].set_index("strike")["oi"].fillna(0)
-        fig = go.Figure([go.Bar(x=pe.index, y=pe.values, name="PE OI", marker_color="#22c55e"),
-                         go.Bar(x=ce.index, y=ce.values, name="CE OI", marker_color="#ef4444")])
-        fig.update_layout(barmode="group", height=260, margin=dict(l=40, r=10, t=10, b=30), paper_bgcolor="#10141b",
-                          plot_bgcolor="#10141b", font=dict(color="#93a0b4", size=11),
-                          legend=dict(orientation="h", y=1.12), yaxis=dict(gridcolor="#222a36"), xaxis=dict(type="category"))
-        st.plotly_chart(fig, theme=None, config={"displayModeBar": False}, key=f"oc_chart_{index}")
-        st.caption(f"OI chg is {'since the earlier snapshot' if intraday else 'vs previous close'}. "
-                   "BUY ideas risk the premium paid; this app does not place orders.")
-        _render_more_analytics(chain_all, full_chain, view, spot, atm, cfg["step"], expiry, now_ist, state, index)
-
 
 
 def initialize_application():
