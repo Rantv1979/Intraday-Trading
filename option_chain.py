@@ -14,6 +14,9 @@ Reading the build-up per side (market convention, call/put writers are the "shor
   CE long build-up / CE short covering / PE short build-up / PE long unwinding  -> bullish
   CE short build-up / CE long unwinding / PE long build-up / PE short covering  -> bearish
 
+Trade calls are MOMENTUM based: the index must be moving (5-minute candles from Kite) AND the option chain must agree
+(build-up, premium, OI walls, PCR) before a call is issued. See momentum_view() and research().
+
 Everything here is analysis for PAPER trading. Nothing in this module sends an order.
 """
 import datetime as dt
@@ -100,7 +103,8 @@ def parse_spot(quotes, index):
     q = quotes.get(INDEX_CONFIG[index]["spot_key"], {})
     ltp = q.get("last_price")
     prev = (q.get("ohlc") or {}).get("close")
-    return {"ltp": ltp, "prev_close": prev, "change_pct": (ltp / prev - 1) * 100 if ltp and prev else None}
+    return {"ltp": ltp, "prev_close": prev, "change_pct": (ltp / prev - 1) * 100 if ltp and prev else None,
+            "token": q.get("instrument_token")}
 
 
 def fetch_spot(kite, index):
@@ -334,7 +338,7 @@ import os
 CALL_START = dt.time(9, 30)      # new calls only inside this window (IST)
 CALL_END = dt.time(15, 0)        # open calls are closed at this time
 CALL_MIN_STRENGTH = ("Moderate", "Strong")
-CALL_CONFIRM_S = 120             # the same direction must hold this long before a call is issued (0 = immediately)
+CALL_CONFIRM_S = 60              # all checks must keep passing this long before a call is issued (0 = immediately)
 CALL_COOLDOWN_S = 900            # gap between two calls on one index
 SL_PCT = 0.25                    # premium stop = entry x (1 - 25%)
 T1_R = 1.0                       # target 1 = entry + 1R (R = entry x SL_PCT); after T1 the stop moves to cost
@@ -345,6 +349,148 @@ MAX_CALLS_PER_INDEX_DAY = 4      # daily cap per index
 PAUSE_AFTER_LOSSES = 2           # this many losing calls in a row on an index = no more new calls on it today
 STRIKE_PICK_ORDER = (0, 1, 2)    # ATM, then ITM-1, then ITM-2 when the nearer strike was already used today
 _OPEN = ("OPEN", "OPEN (T1 hit, SL at cost)")
+
+
+# ----------------------------------------------------------------------------------------------- momentum
+MOM_INTERVAL = "5minute"
+MOM_ROC_BARS = 3             # 3 x 5 min = the last 15 minutes
+MOM_MIN_ROC_PCT = 0.12       # index must have moved at least this % in those 15 minutes, in the call direction
+MOM_MAX_EXT_PCT = 0.50       # but not be stretched more than this % away from its EMA21 (do not chase)
+MOM_FAST, MOM_SLOW = 9, 21   # EMA periods on the 5-minute closes
+MOM_OR_BARS = 3              # opening range = first 15 minutes (9:15 - 9:30)
+MOM_CACHE_S = 60             # candles are re-fetched at most once a minute per index
+MOM_STALE_MIN = 15           # candles older than this are ignored
+MIN_ROOM_PCT = 0.25          # distance (% of spot) to the opposite OI wall needed for the move to run
+WALL_STRENGTHEN_PCT = 5.0    # the opposite wall's OI must not have grown more than this % in the last 10+ minutes
+SOFT_MIN = 2                 # of the 4 supporting checks (PCR, wall, other index, opening range) at least this many must pass
+
+
+def fetch_index_candles(kite, token, now, days=5, interval=MOM_INTERVAL):
+    """5-minute candles of the index (oldest first) from Kite. One historical call. Raises on API failure."""
+    start = dt.datetime.combine(now.date() - dt.timedelta(days=days), dt.time(9, 0))
+    end = dt.datetime.combine(now.date(), dt.time(15, 30))
+    return list(kite.historical_data(int(token), start, end, interval))
+
+
+def _ema(vals, n):
+    k = 2.0 / (n + 1)
+    e = vals[0]
+    out = [e]
+    for v in vals[1:]:
+        e = v * k + e * (1 - k)
+        out.append(e)
+    return out
+
+
+def momentum_view(candles, now):
+    """Index momentum from 5-minute candles. Returns a dict with direction BULLISH / BEARISH / NONE.
+    BULLISH needs: up at least MOM_MIN_ROC_PCT in the last 15 min, EMA9 above EMA21 and rising.  BEARISH mirrors it."""
+    rows = [c for c in (candles or []) if c.get("close") is not None]
+    need = MOM_SLOW + MOM_ROC_BARS + 1
+    out = {"direction": "NONE", "reason": None, "roc_pct": None, "ext_pct": None, "orb_break": None,
+           "orb_high": None, "orb_low": None, "last": None, "bars": len(rows)}
+    if len(rows) < need:
+        out["reason"] = f"only {len(rows)} five-minute candles from Kite (need {need})" if rows else "no candles from Kite"
+        return out
+    last_ts = pd.to_datetime(rows[-1]["date"])
+    if last_ts.tzinfo is not None:
+        last_ts = last_ts.tz_localize(None)
+    if (now.replace(tzinfo=None) - last_ts.to_pydatetime()).total_seconds() > MOM_STALE_MIN * 60:
+        out["reason"] = f"candles are stale (last one {last_ts:%d %b %H:%M})"
+        return out
+    closes = [float(c["close"]) for c in rows]
+    fast, slow = _ema(closes, MOM_FAST), _ema(closes, MOM_SLOW)
+    last = closes[-1]
+    roc = (last / closes[-1 - MOM_ROC_BARS] - 1) * 100
+    ext = (last / slow[-1] - 1) * 100
+    up_trend = fast[-1] > slow[-1] and fast[-1] > fast[-3]
+    dn_trend = fast[-1] < slow[-1] and fast[-1] < fast[-3]
+    today = [c for c in rows if pd.to_datetime(c["date"]).date() == now.date()]
+    if len(today) > MOM_OR_BARS:
+        first = today[:MOM_OR_BARS]
+        hi = max(float(c["high"]) for c in first if c.get("high") is not None)
+        lo = min(float(c["low"]) for c in first if c.get("low") is not None)
+        out.update(orb_high=hi, orb_low=lo, orb_break="above" if last > hi else "below" if last < lo else None)
+    out.update(roc_pct=roc, ext_pct=ext, last=last, ema_fast=fast[-1], ema_slow=slow[-1])
+    if roc >= MOM_MIN_ROC_PCT and up_trend:
+        out["direction"] = "BULLISH"
+    elif roc <= -MOM_MIN_ROC_PCT and dn_trend:
+        out["direction"] = "BEARISH"
+    else:
+        out["reason"] = f"15-min move {roc:+.2f}% (needs {MOM_MIN_ROC_PCT:.2f}% plus an EMA9/21 trend in the same direction)"
+    return out
+
+
+def _opt_row(chain, opt_type, strike):
+    if strike is None:
+        return None
+    r = chain[(chain["type"] == opt_type) & (chain["strike"] == strike)]
+    return None if r.empty else r.iloc[0]
+
+
+def _num(v):
+    return v is not None and not pd.isna(v)
+
+
+def research(view, chain, spot, atm, mom, peer_dir=None):
+    """The pre-call research: index momentum plus what the option chain says. Returns
+    {'direction', 'passed', 'checks': [{'label','ok','detail','hard'}], 'ok', 'total', 'waiting'}.
+    HARD checks must all pass; of the 4 SOFT checks at least SOFT_MIN must pass. Missing data counts as a fail."""
+    mom = mom or {}
+    d = mom.get("direction", "NONE")
+    checks = []
+
+    def add(label, ok, detail, hard=True):
+        checks.append({"label": label, "ok": bool(ok), "detail": detail, "hard": hard})
+
+    if d not in ("BULLISH", "BEARISH"):
+        add("Index momentum", False, mom.get("reason") or "no momentum data")
+        return {"direction": "NONE", "passed": False, "checks": checks, "ok": 0, "total": 1, "waiting": checks[0]["detail"]}
+    bull = d == "BULLISH"
+    ot = "CE" if bull else "PE"
+    roc, ext = mom["roc_pct"], mom["ext_pct"]
+    add("Index momentum", True, f"{roc:+.2f}% in the last 15 min")
+    add("Trend (EMA 9 / 21)", True, f"EMA9 {'above' if bull else 'below'} EMA21 and {'rising' if bull else 'falling'}")
+    add("Not chasing", (ext <= MOM_MAX_EXT_PCT) if bull else (ext >= -MOM_MAX_EXT_PCT),
+        f"{abs(ext):.2f}% from EMA21 (limit {MOM_MAX_EXT_PCT:.2f}%)")
+    add("OI build-up agrees", view.get("direction") == d and view.get("strength") in CALL_MIN_STRENGTH,
+        f"OI view {view.get('direction')} / {view.get('strength')}")
+    row = _opt_row(chain, ot, atm)
+    prem, src = None, ""
+    if row is not None:
+        prem, src = row.get("i_price_chg_pct"), "in the last 10+ min"
+        if not _num(prem):
+            prem, src = row.get("price_chg_pct"), "vs previous close"
+    add("Option premium rising", _num(prem) and prem > 0,
+        f"ATM {ot} {prem:+.1f}% {src}" if _num(prem) else "no premium data")
+    wall = view.get("resistance") if bull else view.get("support")
+    if wall is None:
+        add("Room to run", True, "no OI wall in range")
+    else:
+        room = ((wall - spot) if bull else (spot - wall)) / spot * 100
+        add("Room to run", room >= MIN_ROOM_PCT, f"{room:.2f}% to the {wall:,.0f} OI wall (needs {MIN_ROOM_PCT:.2f}%)")
+    p = view.get("pcr")
+    add("PCR agrees", _num(p) and (p >= 1.0 if bull else p <= 1.0), "no PCR" if not _num(p) else f"PCR {p:.2f}", hard=False)
+    wrow = _opt_row(chain, "CE" if bull else "PE", wall)
+    wchg = None if wrow is None else wrow.get("i_oi_chg_pct")
+    add("Opposite wall not growing", _num(wchg) and wchg < WALL_STRENGTHEN_PCT,
+        f"{wall:,.0f} OI {wchg:+.1f}% in the last 10+ min" if _num(wchg) else "no 10-minute OI history yet", hard=False)
+    add("Other index agrees", peer_dir == d, f"other index: {peer_dir or 'not scanned'}", hard=False)
+    brk = mom.get("orb_break")
+    add("Opening range break", brk == ("above" if bull else "below"),
+        f"{index_word(brk)} the 9:15-9:30 range", hard=False)
+    hard_ok = all(c["ok"] for c in checks if c["hard"])
+    soft_ok = sum(1 for c in checks if not c["hard"] and c["ok"])
+    passed = hard_ok and soft_ok >= SOFT_MIN
+    failed_hard = [c for c in checks if c["hard"] and not c["ok"]]
+    waiting = (f"{failed_hard[0]['label']}: {failed_hard[0]['detail']}" if failed_hard
+               else "" if passed else f"only {soft_ok} of 4 supporting checks (need {SOFT_MIN})")
+    return {"direction": d, "passed": passed, "checks": checks, "ok": sum(1 for c in checks if c["ok"]),
+            "total": len(checks), "waiting": waiting}
+
+
+def index_word(brk):
+    return {"above": "price is above", "below": "price is below"}.get(brk, "price is inside")
 
 
 def in_call_window(now):
@@ -372,6 +518,7 @@ class SignalBook:
         self.signals = []
         self._pending = {}           # index -> (direction, first_seen_ts)
         self._last_call_ts = {}      # index -> ts
+        self.last_research = {}      # index -> latest research() result (for the screen)
         if path and os.path.exists(path):
             try:
                 with open(path, "r", encoding="utf-8") as f:
@@ -389,7 +536,8 @@ class SignalBook:
         except Exception:
             pass
         try:   # CSV mirror, opens directly in Excel
-            pd.DataFrame(self.signals[-1000:]).to_csv(os.path.splitext(self.path)[0] + ".csv", index=False)
+            pd.DataFrame(self.signals[-1000:]).drop(columns=["checks"], errors="ignore").to_csv(
+                os.path.splitext(self.path)[0] + ".csv", index=False)
         except Exception:
             pass
 
@@ -439,12 +587,14 @@ class SignalBook:
                 "open": len(self.open_calls())}
 
     # ---- issuing a call
-    def maybe_issue(self, index, expiry, view, chain, spot, atm, step, now):
-        """Returns the new call dict, or None. Call after analyze(); `view` is its result."""
+    def maybe_issue(self, index, expiry, view, chain, spot, atm, step, now, mom=None, peer_dir=None):
+        """Returns the new call dict, or None. Call after analyze(). `mom` is momentum_view() of the index and
+        `peer_dir` the momentum direction of the other index. A call needs the whole research() to pass."""
         ts = now.timestamp()
-        direction = view["direction"]
-        ok_dir = direction in ("BULLISH", "BEARISH") and view["strength"] in CALL_MIN_STRENGTH
-        if not ok_dir:
+        res = research(view, chain, spot, atm, mom, peer_dir)
+        self.last_research[index] = dict(res, time=f"{now:%H:%M:%S}")
+        direction = res["direction"]
+        if not res["passed"]:
             self._pending.pop(index, None)
             return None
         seen = self._pending.get(index)
@@ -474,18 +624,21 @@ class SignalBook:
             return None
         entry = round(float(row["ltp"]), 2)
         r_amt = entry * SL_PCT
+        roc = mom["roc_pct"]
         sig = {
             "id": f"{index}-{now:%Y%m%d-%H%M%S}", "date": str(now.date()), "time": f"{now:%H:%M:%S}",
-            "index": index, "expiry": str(expiry), "direction": direction, "type": opt_type,
+            "index": index, "expiry": str(expiry), "direction": direction, "type": opt_type, "setup": "Momentum",
             "strike": float(row["strike"]), "symbol": row["symbol"], "zone": row["moneyness"], "lot": int(row["lot"] or 0),
             "entry": entry, "sl": round(entry - r_amt, 2),
             "t1": round(entry + T1_R * r_amt, 2), "t2": round(entry + T2_R * r_amt, 2),
             "spot_entry": round(float(spot), 2),
             "spot_invalid": round(_index_invalidation(direction, spot, view.get("support"), view.get("resistance")), 2),
-            "basis": view["basis"], "strength": view["strength"],
+            "basis": view["basis"], "strength": view["strength"], "mom_roc": round(float(roc), 2),
             "score": None if view["score"] is None else round(float(view["score"]), 2),
-            "why": (f"{'Bullish' if direction == 'BULLISH' else 'Bearish'} build-up, {view['strength']}; "
-                    f"OI range {view.get('support') or 0:,.0f}-{view.get('resistance') or 0:,.0f}"),
+            "why": (f"Momentum {'up' if direction == 'BULLISH' else 'down'} {roc:+.2f}% in 15 min, "
+                    f"{res['ok']}/{res['total']} checks passed; OI range {view.get('support') or 0:,.0f}-{view.get('resistance') or 0:,.0f}"),
+            "checks": res["checks"],
+            "checks_txt": " | ".join(f"{'OK' if c['ok'] else 'NO'} {c['label']}: {c['detail']}" for c in res["checks"]),
             "status": "OPEN", "t1_hit": False, "sl_now": round(entry - r_amt, 2),
             "high": entry, "last_ltp": entry, "exit_price": None, "exit_time": None, "pnl_per_lot": None,
         }
@@ -502,7 +655,7 @@ class SignalBook:
         if price is not None:
             sig["pnl_per_lot"] = round((float(price) - sig["entry"]) * sig["lot"], 0)
 
-    def update(self, index, chain, spot, view, now):
+    def update(self, index, chain, spot, view, now, mom=None):
         """Check the open calls of `index` against the latest prices. Returns the calls that changed."""
         changed = []
         for sig in self.open_calls(index):
@@ -514,6 +667,7 @@ class SignalBook:
             bear = sig["direction"] == "BEARISH"
             opposite = view["direction"] in ("BULLISH", "BEARISH") and view["direction"] != sig["direction"] \
                 and view["strength"] in CALL_MIN_STRENGTH
+            mom_flip = bool(mom) and mom.get("direction") in ("BULLISH", "BEARISH") and mom["direction"] != sig["direction"]
             before = (sig["status"], sig["sl_now"])
             if sig["date"] != str(now.date()):
                 self._close(sig, "EOD (not tracked)", sig["last_ltp"], now)
@@ -523,6 +677,8 @@ class SignalBook:
                 self._close(sig, "TARGET 2", ltp, now)
             elif (spot >= sig["spot_invalid"]) if bear else (spot <= sig["spot_invalid"]):
                 self._close(sig, "INDEX SL", ltp or sig["last_ltp"], now)
+            elif mom_flip:
+                self._close(sig, "MOMENTUM REVERSAL", ltp or sig["last_ltp"], now)
             elif opposite:
                 self._close(sig, "BUILD-UP REVERSAL", ltp or sig["last_ltp"], now)
             elif now.time().replace(tzinfo=None) >= CALL_END:
