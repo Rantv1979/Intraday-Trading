@@ -355,3 +355,33 @@ def adjustment(name, legs, spot, strike=None):
     k = strike if strike is not None else legs[0]["strike"]
     return (f"Index outside {f(k * 0.99)} to {f(k * 1.01)}: move the calendar to the new ATM strike or close it. "
             f"Near expiry 1 day or less: close it or sell the next near-expiry option against the long leg.")
+
+
+# ----------------------------------------------------------------------------------------------- calendar: recommendation and exit date
+def calendar_exit_by(near_expiry, today):
+    """Last day to close a calendar spread: the weekday before the NEAR expiry (never earlier than today).
+    Exchange holidays are not known here, so treat it as a rule of thumb."""
+    d = near_expiry - dt.timedelta(days=1)
+    while d.weekday() >= 5:
+        d -= dt.timedelta(days=1)
+    return max(d, today)
+
+
+def recommend_calendar(cands, budget):
+    """cands: list of {'name','type','strike','near_expiry','far_expiry','cal'} where cal comes from calendar_spread().
+    Rule: only calendars whose debit fits the budget (at least 1 lot); rank by the average estimated P&L at -1%, 0% and +1%
+    index moves divided by the money at risk (the debit). Returns {'status': ok|over_budget|none, 'best', 'alt', ...}."""
+    cands = [c for c in cands if c.get("cal") and c["cal"]["max_loss_per_lot"] > 0]
+    if not cands:
+        return {"status": "none"}
+    afford = [c for c in cands if c["cal"]["lots"] >= 1]
+    if not afford:
+        return {"status": "over_budget", "cheapest": min(c["cal"]["max_loss_per_lot"] for c in cands)}
+
+    def score(c):
+        sc = c["cal"]["scenarios"]
+        return sum(sc[move_label(m)] for m in (-1, 0, 1)) / 3.0 / c["cal"]["max_loss_per_lot"]
+
+    ranked = sorted(afford, key=score, reverse=True)
+    return {"status": "ok", "best": ranked[0], "best_score": score(ranked[0]),
+            "alt": ranked[1] if len(ranked) > 1 else None}
