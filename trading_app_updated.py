@@ -4927,6 +4927,40 @@ def _oc_quote_gap(state, gap=1.1):
     state["last_q"] = time.time()
 
 
+FULL_CHAIN_S = 60
+
+
+def _oc_full_chain(kite, index, expiry, contracts, state, atm, now_ist):
+    """Quotes for EVERY strike of the expiry: PCR, Max Pain and OI walls are only correct on the whole expiry.
+    Cached for FULL_CHAIN_S seconds and shared by the call scan and the tab. Returns a DataFrame or None on failure."""
+    key = (index, expiry)
+    cache = state.setdefault("full", {})
+    hit = cache.get(key)
+    if hit and time.time() - hit[0] < FULL_CHAIN_S:
+        return hit[1]
+    cfg = oc.INDEX_CONFIG[index]
+    fdf = contracts[contracts["expiry"] == expiry]
+    try:
+        _oc_quote_gap(state)
+        quotes = oc.fetch_quotes(kite, cfg["exchange"], fdf["tradingsymbol"].tolist())
+        day = now_ist.date()
+        prev = {int(t): state["prev_oi"].get((day, int(t))) for t in fdf["instrument_token"]}
+        full = oc.build_chain(fdf, quotes, cfg["exchange"], prev, state["snap"], atm, sorted(fdf["strike"].unique()))
+        state.setdefault("full_err", {}).pop(key, None)
+    except Exception as e:
+        state.setdefault("full_err", {})[key] = f"{type(e).__name__}: {str(e)[:120]}"
+        return hit[1] if hit else None            # keep the last good chain rather than none
+    cache[key] = (time.time(), full)
+    return full
+
+
+def _merge_chain(window, full):
+    """Fresh window rows win; the rest of the expiry comes from the full chain (walls can sit outside the window)."""
+    if full is None or full.empty:
+        return window
+    return pd.concat([window, full[~full["symbol"].isin(window["symbol"])]], ignore_index=True)
+
+
 def _oc_momentum(kite, index, token, state, now_ist):
     """Index momentum from 5-minute candles (one Kite historical call per index per minute, cached)."""
     if not token:
@@ -4993,8 +5027,10 @@ def _oc_scan_index(kite, index, state, now_ist):
     chain = oc.build_chain(wdf, quotes, cfg["exchange"], prev_oi, state["snap"], atm, all_strikes)
     if not len(chain):
         return None
-    view = oc.analyze(chain, spot, spot_q["change_pct"], atm, cfg["step"])
+    full = _oc_full_chain(kite, index, expiry, contracts, state, atm, now_ist)
+    view = oc.analyze(chain, spot, spot_q["change_pct"], atm, cfg["step"], full_chain=full)
     mom = _oc_momentum(kite, index, spot_q.get("token"), state, now_ist)
+    chain = _merge_chain(chain, full)                 # research and exits see the window AND the walls outside it
     res = {"chain": chain, "view": view, "mom": mom, "spot": spot, "atm": atm, "expiry": expiry, "time": now_ist}
     state["scan"][index] = res
     state["scan_ts"][index] = time.time()
@@ -5157,6 +5193,7 @@ def _render_call_history(book, now_ist):
         cols = {"date": "Date", "time": "Time", "index": "Index", "type": "Type", "symbol": "Contract", "zone": "Zone",
                 "mom_roc": "Momentum %", "entry": "Entry", "sl": "SL", "t1": "T1", "t2": "T2", "spot_entry": "Spot at entry",
                 "spot_invalid": "Index SL", "status": "Status", "exit_price": "Exit", "exit_time": "Exit time",
+                "pnl_gross_per_lot": "Gross P&L", "charges_per_lot": "Charges", "slippage_per_lot": "Slippage",
                 "pnl_per_lot": "P&L per lot"}
         table = hist[[c for c in cols if c in hist.columns]].rename(columns=cols)
 
@@ -5184,7 +5221,9 @@ def _render_call_history(book, now_ist):
                            file_name=f"option_call_history_{now_ist:%Y%m%d}.csv", mime="text/csv", key="oc_hist_dl")
     else:
         st.caption("No calls match this filter.")
-    st.caption(f"Saved to option_call_history.json/.csv next to the app. Risk controls: max {oc.MAX_CALLS_PER_INDEX_DAY} calls per index per "
+    st.caption("P&L per lot is NET: gross minus estimated brokerage and statutory charges (rates from 1 Apr 2026) and "
+               f"{oc.DEFAULT_SLIPPAGE_PER_UNIT:.2f} per unit slippage each way. Check the rates against your broker's contract note. "
+               f"Saved to option_call_history.json/.csv next to the app. Risk controls: max {oc.MAX_CALLS_PER_INDEX_DAY} calls per index per "
                f"day, pause after {oc.PAUSE_AFTER_LOSSES} losses in a row, no new calls after {oc.EXPIRY_DAY_LAST_CALL:%H:%M} on expiry day. "
                "Stops and targets are checked at each refresh, so a fast spike between refreshes can be missed. Paper analysis, not advice.")
 
@@ -5451,6 +5490,49 @@ def _render_calendar(state, kite, index, chain, spot, atm, step, view, expiry, c
     _render_margin(state, kite, exch, orders_map, lot, best_lots, "cal", now_ist)
 
 
+def _render_more_analytics(window, full, view, spot, atm, step, expiry, now_ist, state, index):
+    """Data quality, top-5 OI walls and model-derived IV / Greeks / spread: everything the compact view hides."""
+    st.markdown("**Data quality**")
+    q = view["data_quality"]
+    q_all = oc.data_quality_report(window)
+    d1, d2, d3, d4 = st.columns(4)
+    d1.metric("Status", q["status"], help=f"Judged on {q.get('scope', '')}: this is what the call gate uses.")
+    d2.metric("Valid quotes", f"{q['coverage_pct']:.0f}%", f"{q['valid_quotes']}/{q['rows']} (core)")
+    d3.metric("Stale / no timestamp", f"{q['stale_quotes']} / {q['unknown_timestamps']}", help=f"Stale = older than {oc.QUOTE_STALE_S} s")
+    d4.metric("Whole window valid", f"{q_all['coverage_pct']:.0f}%", help="Far strikes are often illiquid; they do not block calls.")
+    err = state.get("full_err", {}).get((index, expiry))
+    if full is None:
+        st.warning(f"Full-expiry chain not available ({err or 'not loaded yet'}): PCR, Max Pain and walls use the ATM window only.")
+    else:
+        st.caption(f"PCR, Max Pain and OI walls use all {len(full) // 2} strikes of this expiry (refreshed about every {FULL_CHAIN_S} s).")
+    st.markdown("**Top 5 OI strikes (whole expiry)**")
+    conc = view.get("oi_concentration") or {"CE": [], "PE": []}
+    w1, w2 = st.columns(2)
+    for col, side, title in ((w1, "CE", "Call OI (resistance side)"), (w2, "PE", "Put OI (support side)")):
+        rows = conc.get(side) or []
+        if rows:
+            t = pd.DataFrame(rows).rename(columns={"strike": "Strike", "oi": "OI", "oi_change": "OI change",
+                                                   "oi_change_pct": "OI chg %", "distance_pct": "From spot %"})
+            col.caption(title)
+            col.dataframe(t.style.format({"Strike": "{:,.0f}", "OI": "{:,.0f}", "OI change": "{:,.0f}", "OI chg %": "{:+.1f}",
+                                          "From spot %": "{:+.2f}"}, na_rep="-"), hide_index=True, width="stretch")
+    st.markdown("**IV, Greeks and bid-ask (ATM ±3 strikes, model-derived)**")
+    core = window[(window["strike"] - atm).abs() <= 3 * step]
+    try:
+        met = oc.add_option_metrics(core, spot, expiry, now_ist)
+        wide = oc.wide_view(met)
+        want = ["Strike"]
+        for side in ("CE", "PE"):
+            want += [f"{side} {c}" for c in ("bid", "ask", "spread_pct", "iv_pct", "delta", "gamma", "theta_per_day", "vega_per_iv_point")]
+        t = wide[[c for c in want if c in wide.columns]]
+        fmt = {c: "{:.2f}" for c in t.columns if c != "Strike"} | {"Strike": "{:,.0f}"}
+        st.dataframe(t.style.format(fmt, na_rep="-"), hide_index=True, width="stretch")
+        st.caption("IV and Greeks are Black-Scholes estimates solved from the bid-ask midpoint (or LTP), 6% rate, no dividends, expiry 15:30 IST: "
+                   "they are not exchange figures. theta is per day, vega per 1 IV point. spread_pct = bid-ask spread as % of mid.")
+    except Exception as e:
+        st.caption(f"IV / Greeks unavailable: {type(e).__name__}: {str(e)[:100]}")
+
+
 # ----------------------------------------------------------------------------------------------- the tab
 def render_option_chain_tab(kite_mgr):
     st.markdown(OC_CSS, unsafe_allow_html=True)
@@ -5519,7 +5601,8 @@ def render_option_chain_tab(kite_mgr):
         st.warning("Kite returned no option quotes (market closed or contracts not yet listed).")
         return
 
-    view = oc.analyze(chain_all, spot, spot_q["change_pct"], atm, cfg["step"])
+    full_chain = _oc_full_chain(kite, index, expiry, contracts, state, atm, now_indian())
+    view = oc.analyze(chain_all, spot, spot_q["change_pct"], atm, cfg["step"], full_chain=full_chain)
     book = state["book"]
     now_ist = now_indian()
     have_int = view["intraday_score"] is not None
@@ -5534,18 +5617,21 @@ def render_option_chain_tab(kite_mgr):
     score_txt = "n/a" if view["score"] is None else f"{view['score']:+.2f}"
     st.markdown(
         f"<div class='oc-banner {cls}'><div><div class='oc-dir'>{arrow}{view['direction']}</div>"
-        f"<div class='oc-sub'>OI strength: <b>{view['strength']}</b> · basis: {view['basis']} · score {score_txt}</div></div>"
+        f"<div class='oc-sub'>OI strength: <b>{view['strength']}</b> · basis: {view['basis']} · score {score_txt}<br>"
+        f"Evidence: <b>{view['evidence_quality']}</b> ({view['score_contracts_used']} contracts scored) · "
+        f"quote data: <b>{view['data_quality']['status']}</b> ({view['data_quality'].get('scope', '')})</div></div>"
         f"<div class='oc-sub' style='text-align:right'>{html.escape(_mom_text(mom))}<br>"
         f"{index} · expiry {expiry:%d %b %Y} · lot {int(shown['lot'].iloc[0])}</div></div>", unsafe_allow_html=True)
     chg = spot_q["change_pct"]
+    scope_txt = "full expiry" if view.get("pcr_scope") == "FULL_EXPIRY" else "ATM window only"
     fmt = lambda v: "n/a" if v is None else f"{v:,.0f}"
     cards = [
         _card(index, f"{spot:,.2f}", "n/a" if chg is None else f"{chg:+.2f}% today", "c-blue"),
         _card("ATM strike", f"{atm:,.0f}", f"step {cfg['step']}", "c-purple"),
-        _card("Support", fmt(view["support"]), "highest PE OI", "c-green"),
-        _card("Resistance", fmt(view["resistance"]), "highest CE OI", "c-red"),
-        _card("PCR (OI)", "n/a" if view["pcr"] is None else f"{view['pcr']:.2f}", ">1 put heavy, <1 call heavy", "c-amber"),
-        _card("Max pain", fmt(view["max_pain"]), "expiry magnet", "c-teal"),
+        _card("Support", fmt(view["support"]), f"top PE OI within {oc.WALL_RANGE_PCT:.0f}% of spot", "c-green"),
+        _card("Resistance", fmt(view["resistance"]), f"top CE OI within {oc.WALL_RANGE_PCT:.0f}% of spot", "c-red"),
+        _card("PCR (OI)", "n/a" if view["pcr"] is None else f"{view['pcr']:.2f}", scope_txt, "c-amber"),
+        _card("Max pain", fmt(view["max_pain"]), scope_txt + " · theoretical", "c-teal"),
     ]
     st.markdown(f"<div class='oc-cards'>{''.join(cards)}</div>", unsafe_allow_html=True)
     if basis == "Intraday" and not have_int:
@@ -5614,6 +5700,7 @@ def render_option_chain_tab(kite_mgr):
         st.plotly_chart(fig, theme=None, config={"displayModeBar": False}, key=f"oc_chart_{index}")
         st.caption(f"OI chg is {'since the earlier snapshot' if intraday else 'vs previous close'}. "
                    "BUY ideas risk the premium paid; this app does not place orders.")
+        _render_more_analytics(chain_all, full_chain, view, spot, atm, cfg["step"], expiry, now_ist, state, index)
 
 
 
