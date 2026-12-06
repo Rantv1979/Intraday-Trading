@@ -53,7 +53,8 @@ IST = dt.timezone(dt.timedelta(hours=5, minutes=30))
 QUOTE_STALE_S = 180          # a core option quote older than this (exchange timestamp) is stale
 CORE_STRIKES = 3             # the data-quality gate looks at ATM +/- this many strikes (far strikes are often illiquid)
 MAX_SPREAD_PCT = 1.5         # ATM option bid-ask spread must be at most this % of its mid price
-WALL_RANGE_PCT = 4.0         # OI walls are searched within +/- this % of spot (a wall 10% away is not a wall)
+WALL_RANGE_PCT = 1.0         # INTRADAY OI walls are searched within +/- this % of spot (about one day's range; was 4%, too far for intraday)
+MAJOR_WALL_RANGE_PCT = 4.0   # the positional wall, shown for context only: never used for room-to-run or the index stop
 PREV_OI_RETRY_S = 600        # a failed previous-day OI request is retried after this many seconds, not on every refresh
 # Paper-trade costs, NSE/BSE index options, rates in force from 1 April 2026 (check your broker's contract note)
 COST_BROKERAGE_PER_ORDER = 20.0
@@ -639,6 +640,11 @@ def analyze(chain, spot, spot_change_pct, atm, step, full_chain=None):
         band = spot * WALL_RANGE_PCT / 100
         wall_chain = metric_chain[(metric_chain["strike"] >= spot - band) & (metric_chain["strike"] <= spot + band)]
     sup, res = oi_walls(wall_chain, spot)
+    major_chain = metric_chain
+    if full_chain is not None and not full_chain.empty and spot:
+        mband = spot * MAJOR_WALL_RANGE_PCT / 100
+        major_chain = metric_chain[(metric_chain["strike"] >= spot - mband) & (metric_chain["strike"] <= spot + mband)]
+    major_sup, major_res = oi_walls(major_chain, spot)
     mp = max_pain(metric_chain)
     direction = _label(score)
 
@@ -679,7 +685,7 @@ def analyze(chain, spot, spot_change_pct, atm, step, full_chain=None):
             ideas.append(_leg("SHORT CE", wall, "Call-writing at the highest-OI resistance wall (needs margin; risk is open-ended)"))
     return {"direction": direction, "strength": strength, "score": score, "basis": basis,
             "day_score": day_score, "intraday_score": int_score, "pcr": p, "max_pain": mp,
-            "support": sup, "resistance": res, "ideas": ideas,
+            "support": sup, "resistance": res, "major_support": major_sup, "major_resistance": major_res, "ideas": ideas,
             "oi_total_ce": float(metric_chain.loc[metric_chain["type"] == "CE", "oi"].fillna(0).sum()),
             "oi_total_pe": float(metric_chain.loc[metric_chain["type"] == "PE", "oi"].fillna(0).sum()),
             "pcr_scope": "FULL_EXPIRY" if full_chain is not None and not full_chain.empty else "SUPPLIED_CHAIN",
@@ -849,12 +855,15 @@ def research(view, chain, spot, atm, mom, peer_dir=None):
     spread = None if row is None else row.get("spread_pct")
     add("Tight bid-ask spread", _num(spread) and spread <= MAX_SPREAD_PCT,
         f"ATM {ot} spread {spread:.2f}% (limit {MAX_SPREAD_PCT:.1f}%)" if _num(spread) else "no bid/ask depth from Kite")
-    wall = view.get("resistance") if bull else view.get("support")
-    if wall is None:
-        add("Room to run", False, "OI wall unavailable; cannot validate room", hard=True)
+    wall = view.get("resistance") if bull else view.get("support")       # OI wall strike (exact strike: used for the OI-growth check)
+    zone = view.get("resistance_zone") if bull else view.get("support_zone")   # nearest intraday level from price + OI
+    ref = zone["price"] if zone else wall
+    if ref is None:
+        add("Room to run", False, "no intraday level or OI wall; cannot validate room", hard=True)
     else:
-        room = ((wall - spot) if bull else (spot - wall)) / spot * 100
-        add("Room to run", room >= MIN_ROOM_PCT, f"{room:.2f}% to the {wall:,.0f} OI wall (needs {MIN_ROOM_PCT:.2f}%)")
+        room = ((ref - spot) if bull else (spot - ref)) / spot * 100
+        what = " + ".join(zone["sources"]) if zone else "OI wall"
+        add("Room to run", room >= MIN_ROOM_PCT, f"{room:.2f}% to {ref:,.0f} ({what}) (needs {MIN_ROOM_PCT:.2f}%)")
     p = view.get("pcr")
     add("PCR agrees", _num(p) and (p >= 1.0 if bull else p <= 1.0), "no PCR" if not _num(p) else f"PCR {p:.2f}", hard=False)
     wrow = _opt_row(chain, "CE" if bull else "PE", wall)
@@ -1031,11 +1040,12 @@ class SignalBook:
             "entry": entry, "sl": round(entry - r_amt, 2),
             "t1": round(entry + T1_R * r_amt, 2), "t2": round(entry + T2_R * r_amt, 2),
             "spot_entry": round(float(spot), 2),
-            "spot_invalid": round(_index_invalidation(direction, spot, view.get("support"), view.get("resistance")), 2),
+            "spot_invalid": round(_index_invalidation(direction, spot, view.get("support_level") or view.get("support"),
+                                                      view.get("resistance_level") or view.get("resistance")), 2),
             "basis": view["basis"], "strength": view["strength"], "mom_roc": round(float(roc), 2),
             "score": None if view["score"] is None else round(float(view["score"]), 2),
             "why": (f"Momentum {'up' if direction == 'BULLISH' else 'down'} {roc:+.2f}% in 15 min, "
-                    f"{res['ok']}/{res['total']} checks passed; OI range {view.get('support') or 0:,.0f}-{view.get('resistance') or 0:,.0f}"),
+                    f"{res['ok']}/{res['total']} checks passed; levels {view.get('support_level') or view.get('support') or 0:,.0f}-{view.get('resistance_level') or view.get('resistance') or 0:,.0f}"),
             "checks": res["checks"],
             "checks_txt": " | ".join(f"{'OK' if c['ok'] else 'NO'} {c['label']}: {c['detail']}" for c in res["checks"]),
             "status": "OPEN", "t1_hit": False, "sl_now": round(entry - r_amt, 2),
@@ -1104,6 +1114,92 @@ class SignalBook:
         if changed:
             self._save()
         return changed
+
+
+# ----------------------------------------------------------------------------------------------- intraday support / resistance (added in 2.3)
+# Support and resistance for INTRADAY use: the nearest zones around spot built from price and OI together, instead of the one
+# biggest OI strike in a wide band. Sources: swing lows/highs of the last LEVEL_SESSIONS sessions' closed 5-minute candles
+# (confirmed by LEVEL_SWING_BARS candles each side), the day's and previous day's high/low, and the OI wall within WALL_RANGE_PCT.
+# Levels closer than LEVEL_MERGE_PCT to each other become one zone; a zone with more than one source is a confluence.
+LEVEL_SWING_BARS = 6          # 6 x 5 min = 30 minutes each side before a swing counts
+LEVEL_SESSIONS = 3            # sessions of candles scanned for swings
+LEVEL_MERGE_PCT = 0.10        # levels this close (% of price) are one zone
+LEVEL_MIN_PCT = 0.05          # a level closer to spot than this is not actionable
+LEVEL_MAX_PCT = 1.5           # farther than this is not an intraday level
+
+
+def _level_zones(items):
+    groups = []
+    for price, label in sorted(items):
+        if groups and price - groups[-1][-1][0] <= price * LEVEL_MERGE_PCT / 100:
+            groups[-1].append((price, label))
+        else:
+            groups.append([(price, label)])
+    zones = []
+    for g in groups:
+        prices = [p for p, _ in g]
+        sources = sorted({lab for _, lab in g})
+        zones.append({"price": sum(prices) / len(prices), "low": min(prices), "high": max(prices),
+                      "sources": sources, "strength": len(sources), "touches": len(g)})
+    return zones
+
+
+def intraday_levels(candles, spot, now, oi_support=None, oi_resistance=None):
+    """Nearest support (below spot) and resistance (above spot) zones. Returns {'support', 'resistance', 'supports',
+    'resistances'}; 'support' / 'resistance' are the nearest zone (dict with price, sources, strength, gap_pct) or None, and
+    'supports' / 'resistances' hold up to three zones, nearest first. Without candles only the OI walls are used."""
+    out = {"support": None, "resistance": None, "supports": [], "resistances": []}
+    if not _is_positive_number(spot):
+        return out
+    spot = float(spot)
+    found = []                                         # (price, source)
+    rows = _closed_candles(candles, now)
+    if rows:
+        dates = [_naive_ts(r["date"]).date() for r in rows]
+        sessions = sorted(set(dates))
+        keep = set(sessions[-LEVEL_SESSIONS:])
+        sel = [i for i, d in enumerate(dates) if d in keep]
+        rk, dk = [rows[i] for i in sel], [dates[i] for i in sel]
+        h, lo = [float(r["high"]) for r in rk], [float(r["low"]) for r in rk]
+        n = LEVEL_SWING_BARS
+        for i in range(n, len(rk) - n):
+            if h[i] > max(h[i - n:i]) and h[i] >= max(h[i + 1:i + n + 1]):
+                found.append((h[i], "swing high"))
+            if lo[i] < min(lo[i - n:i]) and lo[i] <= min(lo[i + 1:i + n + 1]):
+                found.append((lo[i], "swing low"))
+        today = [k for k, d in enumerate(dk) if d == sessions[-1]]
+        found.append((max(h[k] for k in today), "day high"))
+        found.append((min(lo[k] for k in today), "day low"))
+        if len(sessions) >= 2:
+            prev = [k for k, d in enumerate(dk) if d == sessions[-2]]
+            found.append((max(h[k] for k in prev), "prev day high"))
+            found.append((min(lo[k] for k in prev), "prev day low"))
+    for wall in (oi_support, oi_resistance):
+        if _is_positive_number(wall):
+            found.append((float(wall), "OI wall"))
+    gap_min, gap_max = spot * LEVEL_MIN_PCT / 100, spot * LEVEL_MAX_PCT / 100
+    below = [(p, lab) for p, lab in found if gap_min <= spot - p <= gap_max]
+    above = [(p, lab) for p, lab in found if gap_min <= p - spot <= gap_max]
+    for key, items, sign in (("supports", below, -1), ("resistances", above, 1)):
+        zones = _level_zones(items)
+        for z in zones:
+            z["gap_pct"] = abs(z["price"] - spot) / spot * 100
+        zones.sort(key=lambda z: z["gap_pct"])
+        out[key] = zones[:3]
+    out["support"] = out["supports"][0] if out["supports"] else None
+    out["resistance"] = out["resistances"][0] if out["resistances"] else None
+    return out
+
+
+def apply_levels(view, levels):
+    """Attach the intraday zones to an analyze() view: support_level / resistance_level (price), support_zone /
+    resistance_zone (detail) and levels (all). The OI wall strikes in view['support'] / view['resistance'] are unchanged."""
+    view["levels"] = levels
+    for side in ("support", "resistance"):
+        z = levels.get(side)
+        view[f"{side}_zone"] = z
+        view[f"{side}_level"] = None if z is None else round(float(z["price"]), 1)
+    return view
 
 
 # ----------------------------------------------------------------------------------------------- 1-lot plan (added in 2.2)
@@ -1404,7 +1500,7 @@ class GreekAlertTracker:
 
 
 # ----------------------------------------------------------------------------------------------- module contract
-MODULE_VERSION = "2.2.0"
+MODULE_VERSION = "2.3.0"
 PAPER_ONLY = True
 ORDER_EXECUTION_ENABLED = False
 
@@ -1414,4 +1510,4 @@ def module_health():
             "order_execution_enabled": ORDER_EXECUTION_ENABLED,
             "analytics": ["full_expiry_pcr", "max_pain", "oi_concentration", "data_quality",
                           "model_iv_greeks", "paper_performance",
-                          "fib50_reversal", "greek_alerts", "one_lot_plan"]}
+                          "fib50_reversal", "greek_alerts", "one_lot_plan", "intraday_levels"]}
