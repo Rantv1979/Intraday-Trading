@@ -36,9 +36,14 @@ class GateResult:
     oos_expectancy_r: float = 0.0
     exits: dict = field(default_factory=dict)
     same_bar_collisions: int = 0
+    insufficient: bool = False       # True only when the verdict is "too few simulated trades" (NOT a bad edge)
 
     def as_dict(self):
         return dict(self.__dict__)
+
+    def status(self):
+        """PASS, INSUFFICIENT (not enough trades to judge: show as watch-only, never trade) or BLOCKED (judged and failed)."""
+        return "PASS" if self.passed else "INSUFFICIENT" if self.insufficient else "BLOCKED"
 
 
 def profit_factor(net_rs):
@@ -63,7 +68,7 @@ def evaluate(trades, pool=None):
     {'trades': n, 'expectancy_r': x} for the same strategy across all stocks. Returns a GateResult."""
     n = len(trades)
     if n == 0:
-        return GateResult(False, "no simulated trades in the history window")
+        return GateResult(False, "no simulated trades in the history window", insufficient=True)
     rs = [float(t["net_r"]) for t in trades]
     wins = sum(1 for r in rs if r > 0)
     exits = {}
@@ -81,6 +86,7 @@ def evaluate(trades, pool=None):
 
     if n < BT_MIN_TRADES:
         res.reason = f"only {n} simulated trades (need {BT_MIN_TRADES})"
+        res.insufficient = True
     elif res.expectancy_r < BT_MIN_EXPECTANCY_R:
         res.reason = f"expectancy {res.expectancy_r:+.2f}R is below {BT_MIN_EXPECTANCY_R:+.2f}R"
     elif res.profit_factor < BT_MIN_PROFIT_FACTOR:
