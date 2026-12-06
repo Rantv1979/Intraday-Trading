@@ -57,7 +57,7 @@ def _contract_history(kite, token, start, end, pace):
     _sleep_pace(pace)
     rows = kite.historical_data(int(token), start, end, "5minute", oi=True) or []
     if not rows:
-        return pd.DataFrame(columns=["open", "high", "low", "close", "volume", "oi"])
+        return pd.DataFrame(columns=["open", "high", "low", "close", "volume", "oi"], index=pd.DatetimeIndex([]))
     df = pd.DataFrame(rows)
     df["ts"] = [_naive(d) for d in df["date"]]
     df = df.set_index("ts").sort_index()
@@ -69,6 +69,8 @@ def _contract_history(kite, token, start, end, pace):
 
 def _day_frame(hist, day, starts):
     """One contract's bars for `day` aligned to the index bar starts; empty bars carry the last price forward (volume 0)."""
+    if hist is None or hist.empty or not isinstance(hist.index, pd.DatetimeIndex):
+        return None
     d = hist[hist.index.date == day]
     if d.empty:
         return None
@@ -82,6 +84,8 @@ def _day_frame(hist, day, starts):
 
 
 def _last_of_day(hist, day):
+    if hist is None or hist.empty or not isinstance(hist.index, pd.DatetimeIndex):
+        return (None, None)
     d = hist[hist.index.date == day]
     d = d.dropna(subset=["close"])
     return (None, None) if d.empty else (float(d["close"].iloc[-1]), None if pd.isna(d["oi"].iloc[-1]) else float(d["oi"].iloc[-1]))
