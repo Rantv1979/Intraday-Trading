@@ -3,6 +3,7 @@ import datetime as dt, os, tempfile, math
 import pandas as pd
 import option_chain as oc
 import backtest as bt
+bt._sleep_pace = lambda *a, **k: None          # no rate-limit sleeping against a fake Kite
 
 IST = oc.IST
 NOW = dt.datetime(2026, 12, 4, 16, 0, tzinfo=IST)               # Friday after the close
@@ -40,6 +41,8 @@ class Kite:
     def historical_data(s, token, a, b, interval, oi=False):
         s.hist_calls += 1
         out = []
+        if token != 256265 and (token // 10) % 100 == 0 and token // 10 > 24000 and getattr(s, "gaps", False):
+            return []                                   # contract listed later: Kite has no candles for it
         for di, day in enumerate(DAYS):
             if day < a.date() or day > b.date():
                 continue
@@ -84,5 +87,8 @@ res2 = bt.run_backtest(Kite(), indices=("NIFTY",), days=4, max_dte=7, now=NOW, c
 check("immediate mode runs too", res2["summary"]["calls_issued"] >= res["summary"]["calls_issued"], f"{res2['summary']['calls_issued']} vs {res['summary']['calls_issued']}")
 res3 = bt.run_backtest(Kite(), indices=("NIFTY",), days=4, max_dte=2, now=NOW)
 check("max_dte filter skips far days and says so", (res3["coverage"]["note"].str.startswith("skipped")).any())
+kg = Kite(); kg.gaps = True
+res4 = bt.run_backtest(kg, indices=("NIFTY",), days=4, max_dte=7, now=NOW)
+check("contracts with no history (listed later) do not crash the replay", len(res4["coverage"]) >= 3 and res4["summary"]["calls_issued"] >= 0)
 print(f"\n{passed}/{passed + failed} checks passed")
 raise SystemExit(1 if failed else 0)
