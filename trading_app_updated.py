@@ -42,6 +42,7 @@ import traceback
 from datetime import timedelta
 import threading
 import backtest_gate as bg      # pre-trade backtest gate (pure maths, unit tested)
+import strategy_rules as sr     # one entry rule for live scan and backtest replay, signal grades (pure, unit tested)
 import backtest as bt         # replay backtest of the option-call strategy on Kite history (paper only)
 import option_chain as oc      # NIFTY / SENSEX / BANKNIFTY option-chain analytics from Kite
 import hedge as hg             # index-option hedge structures and calendar spread
@@ -263,6 +264,9 @@ MIN_STOP_PCT = 0.0035       # stop never tighter than 0.35% of price (noise)
 MAX_STOP_PCT = 0.015        # ...or wider than 1.5% (not an intraday-sized risk)
 REVERSION_STRATEGIES = {"RSI_MeanReversion", "Bollinger_Reversion", "RSI_Overbought",
                         "Bollinger_Rejection", "Trend_Reversal", "RSI_Divergence"}  # quality_score gate for auto-execution (80 was almost unreachable)
+NO_LIVE_RULE = {"RSI_Divergence", "MACD_Trend"}   # listed in HIGH_ACCURACY_STRATEGIES but no live signal and no replay rule exists for them
+SURFACE_UNPROVEN_SIGNALS = True   # a signal whose backtest evidence is missing or weak is no longer dropped silently inside the strategy;
+                                  # it reaches the backtest-gate stage, which blocks it (never trades it) and records WHY. Set False for the old behaviour.
 PRICE_REFRESH_MS = 30000
 
 MARKET_OPTIONS = ["CASH"]
@@ -1024,12 +1028,15 @@ class SignalQualityFilter:
                 rsi_val = data["RSI14"].iloc[-1]
                 vwap = data["VWAP"].iloc[-1]
 
+                is_breakout = signal.get("strategy") in sr.BREAKOUT_STRATEGIES
                 if not is_reversion:
-                    # 2. Trend alignment
-                    if signal["action"] == "BUY" and not (price > ema8 > ema21 > ema50):
-                        reject("EMAs not aligned"); continue
-                    if signal["action"] == "SELL" and not (price < ema8 < ema21 < ema50):
-                        reject("EMAs not aligned"); continue
+                    # 2. Trend alignment: a HARD test for trend strategies. A breakout fires before the averages line up,
+                    #    so for it the EMA stack and ADX only count in the quality score (soft), and the backtest gate still applies.
+                    if not is_breakout:
+                        if signal["action"] == "BUY" and not (price > ema8 > ema21 > ema50):
+                            reject("EMAs not aligned"); continue
+                        if signal["action"] == "SELL" and not (price < ema8 < ema21 < ema50):
+                            reject("EMAs not aligned"); continue
                     # 3. Avoid chasing extremes
                     if signal["action"] == "BUY" and rsi_val > 70:
                         reject("RSI extreme"); continue
@@ -1040,8 +1047,8 @@ class SignalQualityFilter:
                         reject("too far from VWAP"); continue
                     if signal["action"] == "SELL" and price > vwap * 1.01:
                         reject("too far from VWAP"); continue
-                    # 5. ADX trend strength (sidebar toggle)
-                    if require_adx:
+                    # 5. ADX trend strength (sidebar toggle; trend strategies only)
+                    if require_adx and not is_breakout:
                         adx_val = data["ADX"].iloc[-1] if "ADX" in data.columns else 20
                         if adx_val < 25:
                             reject("ADX < 25"); continue
@@ -1060,6 +1067,7 @@ class SignalQualityFilter:
                 if signal.get("rsi") is None:
                     signal["rsi"] = float(rsi_val)
                 signal["quality_score"] = SignalQualityFilter.calculate_quality_score(signal, data)
+                signal["grade"] = sr.grade_signal(signal["quality_score"])
                 signal["volume_ratio"] = volume_ratio
                 signal["data_source"] = getattr(data, "attrs", {}).get("source")
                 signal["atr_percent"] = atr_percent
@@ -2711,13 +2719,10 @@ class RealBacktestEngine:
             # The three high-accuracy strategies below mirror generate_high_accuracy_signals exactly (same
             # thresholds), so the backtest replays the rule that is actually traded.
             if strategy == "Multi_Confirmation":
-                if (ema8 > ema21 > ema50 and close > vwap and 50 < rsi_val < 70 and vol_avg and vol > vol_avg * 1.5
-                        and adx_val > 25 and macd_line > macd_signal):
-                    return "BUY"
+                return sr.multi_confirmation_side(ema8, ema21, ema50, close, vwap, rsi_val, vol, vol_avg, adx_val,
+                                                  macd_line, macd_signal)
             if strategy == "Enhanced_EMA_VWAP":
-                if (vwap and abs(close - vwap) / vwap < 0.02 and ema8 > ema21 and vol_avg and vol > vol_avg * 1.3
-                        and 45 < rsi_val < 65):
-                    return "BUY" if ema21 > ema50 else "SELL"
+                return sr.ema_vwap_side(ema8, ema21, ema50, close, vwap, rsi_val, vol, vol_avg)
             if strategy == "Volume_Breakout":
                 if vol_avg and vol > vol_avg * 2.0:
                     if close > resistance and rsi_val < 70:
@@ -2730,7 +2735,7 @@ class RealBacktestEngine:
             if strategy == "Bollinger_Reversion" and bb_lower is not None:
                 if close <= bb_lower:
                     return "BUY"
-            if strategy in ("MACD_Momentum", "MACD_Trend"):
+            if strategy == "MACD_Momentum":
                 if macd_line > macd_signal and ema8 > ema21 and close > vwap:
                     return "BUY"
             if strategy == "EMA_VWAP_Downtrend":
@@ -2751,7 +2756,7 @@ class RealBacktestEngine:
                         return "BUY"
                     if close < support:
                         return "SELL"
-            if strategy in ("Trend_Reversal", "RSI_Divergence"):
+            if strategy == "Trend_Reversal":
                 if prev_rsi is not None:
                     if rsi_val > 70 and rsi_val < prev_rsi:
                         return "SELL"
@@ -2900,6 +2905,7 @@ def merge_scan_diag(a, b):
         for k, v in b.get(key, {}).items():
             m[k] = m.get(k, 0) + v
         out[key] = m
+    out["watch"] = (list(a.get("watch", [])) + list(b.get("watch", [])))[:200]
     out["failed_symbols"] = (list(a.get("failed_symbols", [])) + list(b.get("failed_symbols", [])))[:12]
     out["scan_errors"] = (list(a.get("scan_errors", [])) + list(b.get("scan_errors", [])))[:3]
     out["kite_error_samples"] = list(dict.fromkeys(list(a.get("kite_error_samples", [])) + list(b.get("kite_error_samples", []))))[:5]
@@ -3291,15 +3297,10 @@ class MultiStrategyIntradayTrader:
             
             support, resistance = self.calculate_support_resistance(symbol, current_price)
             
-            # Strategy 1: Multi-Confirmation Ultra
-            if (ema8 > ema21 > ema50 and 
-                current_price > vwap and 
-                rsi_val > 50 and rsi_val < 70 and
-                volume > volume_avg * 1.5 and
-                adx_val > 25 and  # ADDED: ADX trend check
-                macd_line > macd_signal):
-                
-                action = "BUY"
+            # Strategy 1: Multi-Confirmation Ultra (BUY and its mirrored SELL: see strategy_rules.py)
+            action = sr.multi_confirmation_side(ema8, ema21, ema50, current_price, vwap, rsi_val, volume, volume_avg,
+                                                adx_val, macd_line, macd_signal)
+            if action:
                 target, stop_loss = self.calculate_improved_stop_target(current_price, action, atr, current_price, support, resistance)
                 rr = abs(target - current_price) / max(abs(current_price - stop_loss), 1e-6)
                 
@@ -3317,21 +3318,14 @@ class MultiStrategyIntradayTrader:
                         "score": 9,
                         "strategy": "Multi_Confirmation",
                         "strategy_name": HIGH_ACCURACY_STRATEGIES["Multi_Confirmation"]["name"],
+                        "volume_ratio": volume / volume_avg if volume_avg > 0 else 1.0,
                         "reason": "Multi-timeframe confirmation with volume"
                     })
             
-            # Strategy 2: Enhanced EMA-VWAP
-            if (abs(current_price - vwap) / vwap < 0.02 and  # Price near VWAP
-                ema8 > ema21 and
-                volume > volume_avg * 1.3 and
-                rsi_val > 45 and rsi_val < 65):
-                
-                # Determine direction based on trend
-                if ema21 > ema50:  # Uptrend
-                    action = "BUY"
-                else:  # Downtrend
-                    action = "SELL"
-                    
+            # Strategy 2: Enhanced EMA-VWAP: BUY needs ema8 > ema21 > ema50, SELL needs ema8 < ema21 < ema50 (strategy_rules.py).
+            # It used to require ema8 > ema21 and then SELL whenever ema21 <= ema50, i.e. a SELL with the fast EMA above the slow one.
+            action = sr.ema_vwap_side(ema8, ema21, ema50, current_price, vwap, rsi_val, volume, volume_avg)
+            if action:
                 target, stop_loss = self.calculate_improved_stop_target(current_price, action, atr, current_price, support, resistance)
                 rr = abs(target - current_price) / max(abs(current_price - stop_loss), 1e-6)
                 
@@ -3349,6 +3343,7 @@ class MultiStrategyIntradayTrader:
                         "score": 8,
                         "strategy": "Enhanced_EMA_VWAP",
                         "strategy_name": HIGH_ACCURACY_STRATEGIES["Enhanced_EMA_VWAP"]["name"],
+                        "volume_ratio": volume / volume_avg if volume_avg > 0 else 1.0,
                         "reason": "Enhanced EMA-VWAP confluence with volume"
                     })
             
@@ -3833,7 +3828,7 @@ class MultiStrategyIntradayTrader:
                 rr = abs(target - live) / max(abs(live - stop_loss), 1e-6)
                 if rr >= 2.5:
                     historical_accuracy = self.data_manager.get_historical_accuracy(symbol, strategy)
-                    if historical_accuracy >= MIN_HIST_WINRATE:
+                    if historical_accuracy >= MIN_HIST_WINRATE or SURFACE_UNPROVEN_SIGNALS:
                         # NEW: Enhanced confidence with ML and market regime
                         base_win_probability = min(0.85, historical_accuracy * 1.1)
                         enhanced_confidence = (base_win_probability + ml_confidence) / 2
@@ -3868,7 +3863,7 @@ class MultiStrategyIntradayTrader:
                 rr = abs(target - live) / max(abs(live - stop_loss), 1e-6)
                 if rr >= 2.5:
                     historical_accuracy = self.data_manager.get_historical_accuracy(symbol, strategy)
-                    if historical_accuracy >= MIN_HIST_WINRATE:
+                    if historical_accuracy >= MIN_HIST_WINRATE or SURFACE_UNPROVEN_SIGNALS:
                         base_win_probability = min(0.80, historical_accuracy * 1.1)
                         enhanced_confidence = (base_win_probability + ml_confidence) / 2
                         win_probability = min(0.85, enhanced_confidence)
@@ -3890,7 +3885,7 @@ class MultiStrategyIntradayTrader:
                 rr = abs(target - live) / max(abs(live - stop_loss), 1e-6)
                 if rr >= 2.5:
                     historical_accuracy = self.data_manager.get_historical_accuracy(symbol, strategy)
-                    if historical_accuracy >= MIN_HIST_WINRATE:
+                    if historical_accuracy >= MIN_HIST_WINRATE or SURFACE_UNPROVEN_SIGNALS:
                         signals.append({
                             "symbol": symbol, "action": action, "entry": live, "current_price": live,
                             "target": target, "stop_loss": stop_loss, "confidence": confidence,
@@ -3906,7 +3901,7 @@ class MultiStrategyIntradayTrader:
                 rr = abs(target - live) / max(abs(live - stop_loss), 1e-6)
                 if rr >= 2.5:
                     historical_accuracy = self.data_manager.get_historical_accuracy(symbol, strategy)
-                    if historical_accuracy >= MIN_HIST_WINRATE:
+                    if historical_accuracy >= MIN_HIST_WINRATE or SURFACE_UNPROVEN_SIGNALS:
                         signals.append({
                             "symbol": symbol, "action": action, "entry": live, "current_price": live,
                             "target": target, "stop_loss": stop_loss, "confidence": confidence,
@@ -3923,7 +3918,7 @@ class MultiStrategyIntradayTrader:
                 rr = abs(target - live) / max(abs(live - stop_loss), 1e-6)
                 if rr >= 2.5:
                     historical_accuracy = self.data_manager.get_historical_accuracy(symbol, strategy)
-                    if historical_accuracy >= MIN_HIST_WINRATE:
+                    if historical_accuracy >= MIN_HIST_WINRATE or SURFACE_UNPROVEN_SIGNALS:
                         signals.append({
                             "symbol": symbol, "action": action, "entry": live, "current_price": live,
                             "target": target, "stop_loss": stop_loss, "confidence": confidence,
@@ -3939,7 +3934,7 @@ class MultiStrategyIntradayTrader:
                 rr = abs(target - live) / max(abs(live - stop_loss), 1e-6)
                 if rr >= 2.5:
                     historical_accuracy = self.data_manager.get_historical_accuracy(symbol, strategy)
-                    if historical_accuracy >= MIN_HIST_WINRATE:
+                    if historical_accuracy >= MIN_HIST_WINRATE or SURFACE_UNPROVEN_SIGNALS:
                         signals.append({
                             "symbol": symbol, "action": action, "entry": live, "current_price": live,
                             "target": target, "stop_loss": stop_loss, "confidence": confidence,
@@ -3955,7 +3950,7 @@ class MultiStrategyIntradayTrader:
                 rr = abs(target - live) / max(abs(live - stop_loss), 1e-6)
                 if rr >= 2.5:
                     historical_accuracy = self.data_manager.get_historical_accuracy(symbol, strategy)
-                    if historical_accuracy >= MIN_HIST_WINRATE:
+                    if historical_accuracy >= MIN_HIST_WINRATE or SURFACE_UNPROVEN_SIGNALS:
                         signals.append({
                             "symbol": symbol, "action": action, "entry": live, "current_price": live,
                             "target": target, "stop_loss": stop_loss, "confidence": confidence,
@@ -3971,7 +3966,7 @@ class MultiStrategyIntradayTrader:
                 rr = abs(target - live) / max(abs(live - stop_loss), 1e-6)
                 if rr >= 2.5:
                     historical_accuracy = self.data_manager.get_historical_accuracy(symbol, strategy)
-                    if historical_accuracy >= MIN_HIST_WINRATE:
+                    if historical_accuracy >= MIN_HIST_WINRATE or SURFACE_UNPROVEN_SIGNALS:
                         signals.append({
                             "symbol": symbol, "action": action, "entry": live, "current_price": live,
                             "target": target, "stop_loss": stop_loss, "confidence": confidence,
@@ -3995,7 +3990,7 @@ class MultiStrategyIntradayTrader:
                     rr = abs(target - live) / max(abs(live - stop_loss), 1e-6)
                     if rr >= 2.5:
                         historical_accuracy = self.data_manager.get_historical_accuracy(symbol, strategy)
-                        if historical_accuracy >= MIN_HIST_WINRATE:
+                        if historical_accuracy >= MIN_HIST_WINRATE or SURFACE_UNPROVEN_SIGNALS:
                             signals.append({
                                 "symbol": symbol, "action": action, "entry": live, "current_price": live,
                                 "target": target, "stop_loss": stop_loss, "confidence": confidence,
@@ -4017,7 +4012,7 @@ class MultiStrategyIntradayTrader:
                 rr = abs(target - live) / max(abs(live - stop_loss), 1e-6)
                 if rr >= 2.5:
                     historical_accuracy = self.data_manager.get_historical_accuracy(symbol, strategy)
-                    if historical_accuracy >= MIN_HIST_WINRATE:
+                    if historical_accuracy >= MIN_HIST_WINRATE or SURFACE_UNPROVEN_SIGNALS:
                         signals.append({
                             "symbol": symbol, "action": action, "entry": live, "current_price": live,
                             "target": target, "stop_loss": stop_loss, "confidence": confidence,
@@ -4231,7 +4226,7 @@ class MultiStrategyIntradayTrader:
         diag["after min confidence/score"] = len(signals)
 
         # Pre-trade backtest gate: replay each surviving signal's strategy on that stock's last 60 days
-        validated = []
+        validated, unproven = [], []
         for s in signals:
             g = self.data_manager.get_backtest_gate(s["symbol"], s.get("strategy"))
             if g.passed:
@@ -4242,6 +4237,10 @@ class MultiStrategyIntradayTrader:
                 diag["blocked by backtest gate"] += 1
                 reject_reasons[f"backtest gate: {g.reason.split(' (')[0].split(' is ')[0]}"] += 1
                 rejected_rows.append(self._signal_row(s, "REJECTED", f"backtest gate: {g.reason}"))
+                if getattr(g, "insufficient", False):
+                    # too few simulated trades to judge: NOT a bad edge. Shown on the watchlist, never traded.
+                    s["bt_trades"], s["bt_reason"] = g.trades, g.reason
+                    unproven.append(s)
         signals = validated
         diag["after backtest gate"] = len(signals)
         
@@ -4254,6 +4253,25 @@ class MultiStrategyIntradayTrader:
             st.info(f"📊 Filtered {len(signals)} → {len(filtered_signals)} high-quality signals")
             signals = filtered_signals
         diag["final signals"] = len(signals)
+
+        # Grades (A / B / WATCH) for the tradable list; WATCH-grade and unproven signals are never auto-executed
+        for s in signals:
+            if s.get("grade") is None:
+                s["grade"] = sr.grade_signal(s.get("quality_score"))
+            diag[f"grade {s['grade']}" if s.get("grade") else "no grade (quality below 50)"] += 1
+
+        # Watchlist: the strategy fired and passed the quality rules but there is not enough backtest history to judge it
+        watch = []
+        if unproven:
+            if apply_filter:
+                unproven = self.data_manager.filter_high_quality_signals(unproven, require_adx=require_adx, diag=None, rejected=None)
+            for s in unproven:
+                watch.append({"Symbol": s["symbol"].replace(".NS", ""), "Action": s["action"],
+                              "Strategy": s.get("strategy_name") or s.get("strategy"), "Entry": round(float(s["entry"]), 2),
+                              "Target": round(float(s["target"]), 2), "Stop": round(float(s["stop_loss"]), 2),
+                              "R:R": round(float(s.get("risk_reward", 0)), 2), "Quality": s.get("quality_score"),
+                              "Evidence": s.get("bt_reason", "")})
+        diag["watchlist: not enough backtest evidence"] = len(watch)
         self.log_signal_rows(rejected_rows)
         km = self.data_manager.kite_manager
         failed_detail = []
@@ -4263,7 +4281,7 @@ class MultiStrategyIntradayTrader:
             else:
                 failed_detail.append(sym)
         self.last_scan_diag = {
-            "funnel": dict(diag), "rejections": dict(reject_reasons),
+            "funnel": dict(diag), "rejections": dict(reject_reasons), "watch": watch,
             "failed_symbols": failed_detail,
             "scan_errors": scan_errors,
             "kite_status": ("connected" if km.is_authenticated else "NOT connected") +
@@ -4778,7 +4796,8 @@ def render_manual_execution(trader, signals):
 # ======================================================================================================
 # Backtest Gate tab
 # ======================================================================================================
-GATE_STRATEGIES = list(TRADING_STRATEGIES) + [k for k in HIGH_ACCURACY_STRATEGIES if k not in TRADING_STRATEGIES]
+GATE_STRATEGIES = [k for k in list(TRADING_STRATEGIES) + [k for k in HIGH_ACCURACY_STRATEGIES if k not in TRADING_STRATEGIES]
+                   if k not in NO_LIVE_RULE]
 UNIVERSES = {"Nifty 50": lambda: NIFTY_50, "Nifty 100": lambda: NIFTY_100, "Midcap 150": lambda: NIFTY_MIDCAP_150,
              "F&O Stocks": lambda: FNO_STOCKS, "All Stocks": lambda: ALL_STOCKS}
 
@@ -4789,7 +4808,7 @@ def _gate_rows(frame):
         pf = r.get("profit_factor")
         out.append({
             "Stock": str(r["symbol"]).replace(".NS", ""), "Strategy": r["strategy"],
-            "Gate": "PASS" if r["passed"] else "BLOCKED", "Trades": int(r["trades"]),
+            "Gate": "PASS" if r["passed"] else "INSUFFICIENT" if r.get("insufficient") else "BLOCKED", "Trades": int(r["trades"]),
             "Win %": round(r["win_rate"] * 100), "Expectancy (R)": round(r["expectancy_r"], 2),
             "Profit factor": None if pf is None else round(min(pf, 99.0), 2),
             "Max DD (R)": round(r["max_drawdown_r"], 1), "Recent third (R)": round(r["oos_expectancy_r"], 2),
@@ -4841,10 +4860,12 @@ def render_backtest_gate_tab(trader):
         return
     table = _gate_rows(frame)
     passed = int((table["Gate"] == "PASS").sum())
-    m = st.columns(3)
+    m = st.columns(4)
+    insufficient = int((table["Gate"] == "INSUFFICIENT").sum())
     m[0].metric("Stock + strategy pairs tested", len(table))
     m[1].metric("Passed", passed)
-    m[2].metric("Blocked", len(table) - passed)
+    m[2].metric("Not enough trades to judge", insufficient)
+    m[3].metric("Blocked (judged, weak edge)", len(table) - passed - insufficient)
 
     pool = []
     for strat, per in eng.pool_by.items():
@@ -4860,12 +4881,13 @@ def render_backtest_gate_tab(trader):
         st.caption(f"A strategy with {bg.POOL_MIN_TRADES}+ trades across stocks and zero or negative expectancy is blocked everywhere.")
 
     st.markdown("**By stock and strategy**")
-    show = st.radio("Show", ["All", "PASS", "BLOCKED"], horizontal=True, key="bt_show")
+    show = st.radio("Show", ["All", "PASS", "INSUFFICIENT", "BLOCKED"], horizontal=True, key="bt_show")
     view = table if show == "All" else table[table["Gate"] == show]
     st.dataframe(view.sort_values(["Gate", "Expectancy (R)"], ascending=[False, False]), hide_index=True, width="stretch")
     st.download_button("Download backtest results (CSV)", view.to_csv(index=False).encode("utf-8"),
                        file_name=f"backtest_gate_{now_indian():%Y%m%d}.csv", mime="text/csv", key="bt_dl")
-    st.caption("Results describe the past 60 days only. A pass is permission to paper-trade, not a forecast.")
+    st.caption("Results describe the past 60 days only. A pass is permission to paper-trade, not a forecast. INSUFFICIENT means fewer than "
+               f"{bg.BT_MIN_TRADES} simulated trades: the setup is listed on the scanner's watchlist but is not traded.")
 
 
 # ======================================================================================================
@@ -6413,6 +6435,9 @@ if __name__ == "__main__":
                             st.write("**Funnel**", _d["funnel"])
                             if _d["rejections"]:
                                 st.write("**Rejected by quality filter**", _d["rejections"])
+                            if _d.get("watch"):
+                                st.write("**Watchlist: the strategy fired, but the stock has too little backtest history to judge it (never traded)**")
+                                st.dataframe(pd.DataFrame(_d["watch"]), hide_index=True, width="stretch")
                             st.caption("If 'raw signals from strategies' is 0, no stock currently meets any strategy's entry rule. "
                                        "If 'synthetic demo data' > 0, Yahoo Finance is failing and those stocks are skipped.")
                 
@@ -6422,6 +6447,16 @@ if __name__ == "__main__":
                         sell_signals = [s for s in signals if s["action"] == "SELL"]
                     
                         st.success(f"✅ Found {len(buy_signals)} BUY signals and {len(sell_signals)} SELL signals (After quality filtering)")
+                        from collections import Counter as _GradeCounter
+                        _g = _GradeCounter(x.get("grade") or "-" for x in signals)
+                        _m = st.columns(6)
+                        _fn = (_d or {}).get("funnel", {})
+                        _m[0].metric("Stocks scanned", _fn.get("symbols scanned", 0))
+                        _m[1].metric("Raw signals", _fn.get("raw signals from strategies", 0))
+                        _m[2].metric("Grade A", _g.get("A", 0))
+                        _m[3].metric("Grade B", _g.get("B", 0))
+                        _m[4].metric("Watch grade", _g.get("WATCH", 0))
+                        _m[5].metric("Not enough evidence", len((_d or {}).get("watch", [])))
                     
                         data_rows = []
                         for s in signals:
@@ -6440,6 +6475,7 @@ if __name__ == "__main__":
                         
                             data_rows.append({
                                 "Symbol": s["symbol"].replace(".NS",""),
+                                "Grade": s.get("grade") or "-",
                                 "Action": s["action"],
                                 "Strategy": strategy_display,
                                 "Entry Price": f"₹{s['entry']:.2f}",
@@ -6455,6 +6491,8 @@ if __name__ == "__main__":
                             })
                     
                         st.dataframe(pd.DataFrame(data_rows), width='stretch')
+                        st.caption(f"Grade A = quality {sr.GRADE_A_MIN}+, B = {sr.GRADE_B_MIN}-{sr.GRADE_A_MIN - 1}, WATCH = {sr.GRADE_WATCH_MIN}-{sr.GRADE_B_MIN - 1}. "
+                                   "Only A and B can be auto-executed. Grades rank today's setup; they are not a forecast.")
                     
                         # AUTO-EXECUTION: after a full scan, or on request. Blocked entries are logged with the reason.
                         if trader.auto_execution and (auto_exec_btn or (auto_generate and exec_signals)):
@@ -6514,6 +6552,9 @@ if __name__ == "__main__":
                             st.write("**Funnel**", _ld.get("funnel", {}))
                             if _ld.get("rejections"):
                                 st.write("**Rejected by quality filter**", _ld["rejections"])
+                            if _ld.get("watch"):
+                                st.write("**Watchlist: too little backtest history to judge (never traded)**")
+                                st.dataframe(pd.DataFrame(_ld["watch"]), hide_index=True, width="stretch")
                             if _ld.get("kite_calls"):
                                 st.write("**Kite data requests**", _ld["kite_calls"])
                             if _ld.get("failed_symbols"):
