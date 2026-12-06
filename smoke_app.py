@@ -4,7 +4,7 @@ import pandas as pd
 import option_chain as oc
 import test_fib_greek as T
 
-src = open("trading_app.py", encoding="utf-8").read()
+src = open("trading_app_updated.py", encoding="utf-8").read()
 tree = ast.parse(src)
 want = {"_oc_index_candles", "_oc_greek_update", "_oc_fib_refresh", "_flush_notifications", "_render_greek_alerts",
         "_render_fib_panel", "_oc_quote_gap", "_render_chain_panel", "_oc_scan_index", "render_option_chain_tab"}
@@ -24,7 +24,7 @@ ns = {"st": st, "oc": oc, "pd": pd, "html": html, "time": time, "market_open": l
       "now_indian": lambda: dt.datetime.now(IST)}
 for node in tree.body:
     if isinstance(node, ast.FunctionDef) and node.name in want:
-        exec(compile(ast.Module([node], []), "trading_app.py", "exec"), ns)
+        exec(compile(ast.Module([node], []), "trading_app_updated.py", "exec"), ns)
 print("functions loaded:", sorted(n for n in want if n in ns))
 
 # fake kite: index quote + 5-minute candles of the bullish reversal scenario
