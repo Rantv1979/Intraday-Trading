@@ -4927,6 +4927,67 @@ def _oc_quote_gap(state, gap=1.1):
     state["last_q"] = time.time()
 
 
+SEED_STRIKES = 6          # option contracts within ATM +/- this many strikes get their intraday OI history from Kite
+
+
+def _oc_seed_oi(kite, state, index, wdf, atm, step, now_ist):
+    """Fill the snapshot store with today's 5-minute premium/OI history of ATM +/- SEED_STRIKES (nearest strikes first), so
+    "OI vs 10 / 30 minutes ago" works from the first refresh and after a restart. Time-boxed per refresh; the rest follows on
+    the next refreshes. Never raises: on failure the live snapshots simply start from zero as before."""
+    try:
+        near = wdf[(wdf["strike"] - atm).abs() <= SEED_STRIKES * step + 1e-9].copy()
+        near["_d"] = (near["strike"] - atm).abs()
+        toks = [int(t) for t in near.sort_values("_d")["instrument_token"]]
+        stat = oc.seed_intraday_oi(kite, toks, state["snap"], state.setdefault("seed_cache", {}), now_ist)
+        state.setdefault("seed_stat", {})[index] = dict(stat, total=len(toks))
+        state.setdefault("seed_err", {}).pop(index, None)
+    except Exception as e:
+        state.setdefault("seed_err", {})[index] = f"{type(e).__name__}: {str(e)[:100]}"
+
+
+def _oc_futures(kite, index, state, spot, now_ist):
+    """Index-futures build-up (price + OI + basis). Cached FUT_CACHE_S seconds per index; one quote call, the previous-day OI
+    once a day and the 5-minute OI candles once a minute. On failure the last good read is kept. Analysis only."""
+    cache = state.setdefault("fut", {})
+    hit = cache.get(index)
+    if hit and time.time() - hit[0] < oc.FUT_CACHE_S:
+        return hit[1]
+    cfg = oc.INDEX_CONFIG[index]
+    day = now_ist.date()
+    try:
+        fc = state.setdefault("fut_contracts", {})
+        if index not in fc or fc[index][0] != day:
+            fc[index] = (day, oc.load_futures(kite, index))
+        futs = oc.pick_futures(fc[index][1], day, 2)
+        if not futs:
+            raise RuntimeError("no upcoming futures contract")
+        _oc_quote_gap(state)
+        quotes = oc.fetch_quotes(kite, cfg["exchange"], [f["symbol"] for f in futs])
+        toks = [f["token"] for f in futs]
+        missing = [t for t in toks if (day, t) not in state["prev_oi"]]
+        if missing:
+            oc.fetch_prev_oi(kite, missing, state["prev_oi"], day)
+        prev = {t: state["prev_oi"].get((day, t)) for t in toks}
+        bars = state.setdefault("fut_bars", {})
+        candles = {}
+        for f in futs:
+            b = bars.get(f["token"])
+            if not b or time.time() - b[0] > oc.MOM_CACHE_S:
+                try:
+                    b = (time.time(), oc.fetch_intraday_oi(kite, f["token"], now_ist))
+                except Exception:
+                    b = (time.time(), (b[1] if b else []))
+                bars[f["token"]] = b
+            candles[f["token"]] = b[1]
+        fv = oc.futures_view(spot, futs, quotes, cfg["exchange"], prev, candles, now_ist)
+        state.setdefault("fut_err", {}).pop(index, None)
+    except Exception as e:
+        state.setdefault("fut_err", {})[index] = f"{type(e).__name__}: {str(e)[:120]}"
+        return hit[1] if hit else None
+    cache[index] = (time.time(), fv)
+    return fv
+
+
 FULL_CHAIN_S = 60
 
 
@@ -5001,7 +5062,7 @@ def _oc_scan_index(kite, index, state, now_ist):
     spot_q = None
     if saved:
         _oc_quote_gap(state)
-        quotes = oc.fetch_quotes(kite, cfg["exchange"], saved["df"]["tradingsymbol"].tolist(), [cfg["spot_key"]])
+        quotes = oc.fetch_quotes(kite, cfg["exchange"], saved["df"]["tradingsymbol"].tolist(), [cfg["spot_key"], oc.VIX_KEY])
         spot_q = oc.parse_spot(quotes, index)
     if not saved or not spot_q or not spot_q["ltp"] or abs(spot_q["ltp"] - saved["atm"]) > 3 * cfg["step"]:
         _oc_quote_gap(state)
@@ -5012,9 +5073,10 @@ def _oc_scan_index(kite, index, state, now_ist):
         saved = {"df": wdf, "atm": atm}
         state["scan_win"][key] = saved
         _oc_quote_gap(state)
-        quotes = oc.fetch_quotes(kite, cfg["exchange"], wdf["tradingsymbol"].tolist(), [cfg["spot_key"]])
+        quotes = oc.fetch_quotes(kite, cfg["exchange"], wdf["tradingsymbol"].tolist(), [cfg["spot_key"], oc.VIX_KEY])
         spot_q = oc.parse_spot(quotes, index)
     wdf, atm, spot = saved["df"], saved["atm"], spot_q["ltp"]
+    state["vix"] = oc.parse_vix(quotes)
     # previous-day OI only for the strikes the bias score uses (ATM +/- BIAS_STRIKES); cached for the day
     lo, hi = atm - oc.BIAS_STRIKES * cfg["step"], atm + oc.BIAS_STRIKES * cfg["step"]
     toks = [int(t) for t in wdf[(wdf["strike"] >= lo) & (wdf["strike"] <= hi)]["instrument_token"]]
@@ -5024,6 +5086,7 @@ def _oc_scan_index(kite, index, state, now_ist):
         oc.fetch_prev_oi(kite, missing, state["prev_oi"], day)
     prev_oi = {t: state["prev_oi"].get((day, t)) for t in toks}
     all_strikes = sorted(contracts[contracts["expiry"] == expiry]["strike"].unique())
+    _oc_seed_oi(kite, state, index, wdf, atm, cfg["step"], now_ist)      # today's OI history first: 10 / 30 min references at once
     chain = oc.build_chain(wdf, quotes, cfg["exchange"], prev_oi, state["snap"], atm, all_strikes)
     if not len(chain):
         return None
@@ -5036,7 +5099,8 @@ def _oc_scan_index(kite, index, state, now_ist):
     except Exception as e:
         state.setdefault("greek_err", {})[index] = f"{type(e).__name__}: {str(e)[:100]}"
     chain = _merge_chain(chain, full)                 # research and exits see the window AND the walls outside it
-    res = {"chain": chain, "view": view, "mom": mom, "spot": spot, "atm": atm, "expiry": expiry, "time": now_ist}
+    fut = _oc_futures(kite, index, state, spot, now_ist)
+    res = {"chain": chain, "view": view, "mom": mom, "spot": spot, "atm": atm, "expiry": expiry, "time": now_ist, "fut": fut}
     state["scan"][index] = res
     state["scan_ts"][index] = time.time()
     return res
@@ -5064,7 +5128,7 @@ def _oc_run_calls(kite_mgr, state, book, now_ist):
                      if i != index and r.get("mom")), None)
         book.update(index, res["chain"], res["spot"], res["view"], now_ist, res.get("mom"))
         book.maybe_issue(index, res["expiry"], res["view"], res["chain"], res["spot"], res["atm"],
-                         oc.INDEX_CONFIG[index]["step"], now_ist, res.get("mom"), peer)
+                         oc.INDEX_CONFIG[index]["step"], now_ist, res.get("mom"), peer, fut=res.get("fut"), vix=state.get("vix"))
 
 
 # ----------------------------------------------------------------------------------------------- Greek alerts, Fibonacci 0.50, notifications
@@ -5270,6 +5334,40 @@ def _check_pills(checks):
 
 def _card(key, value, sub, cls):
     return f"<div class='oc-card {cls}'><div class='k'>{key}</div><div class='v'>{value}</div><div class='s'>{sub}</div></div>"
+
+
+def _vix_card(state):
+    v = state.get("vix") or {}
+    if v.get("ltp") is None:
+        return _card("India VIX", "n/a", "no VIX quote", "c-amber")
+    chg = "" if v.get("change_pct") is None else f"{v['change_pct']:+.1f}% · "
+    return _card("India VIX", f"{v['ltp']:.2f}", chg + v["regime"], "c-red" if v["ltp"] > oc.VIX_HIGH else "c-green" if v["ltp"] < oc.VIX_LOW else "c-amber")
+
+
+def _render_futures_strip(fut, state, index):
+    """Index-futures build-up: the cleaner read of big-player direction. Information only; it is recorded on each call but
+    never decides one."""
+    if not fut or fut.get("status") != "VALID":
+        err = (state.get("fut_err") or {}).get(index) or (fut or {}).get("reason") or "no data"
+        st.caption(f"Futures build-up: not available ({err})")
+        st.markdown(f"<div class='oc-cards'>{_vix_card(state)}</div>", unsafe_allow_html=True)
+        return
+    tone = {"BULLISH": "c-green", "BEARISH": "c-red"}.get(fut["direction"], "c-amber")
+    arrow = {"BULLISH": "▲ ", "BEARISH": "▼ "}.get(fut["direction"], "◆ ")
+    fmtp = lambda v: "n/a" if v is None else f"{v:+.2f}%"
+    oi_txt = "n/a" if fut.get("oi") is None else f"{fut['oi'] / 1e5:,.2f} L"
+    roll = f" · rollover {fut['rollover_pct']:.0f}% in next month" if fut.get("rollover_pct") is not None and fut["dte"] <= 7 else ""
+    comb = " · near + next month OI" if fut.get("combined_expiries") else ""
+    cards = [
+        _card(f"{index} FUT", f"{fut['ltp']:,.2f}", f"{fmtp(fut.get('price_chg_pct'))} today · {fut['symbol']}", "c-blue"),
+        _card("Futures build-up", f"{arrow}{fut['label']}", f"{fut['basis_used']}" + (f" · {fut['i_minutes']:.0f} min" if fut["basis_used"] == "intraday" else ""), tone),
+        _card("Futures OI", oi_txt, f"day {fmtp(fut.get('oi_chg_pct'))}" + (f" · {fmtp(fut.get('i_oi_chg_pct'))} in {fut['i_minutes']:.0f} min" if fut.get("i_oi_chg_pct") is not None else "") + comb, "c-purple"),
+        _vix_card(state),
+        _card("Basis", "n/a" if fut.get("basis") is None else f"{fut['basis']:+,.1f}", ("n/a" if fut.get("basis_pct") is None else f"{fut['basis_pct']:+.2f}% over spot") + roll
+              + ("" if fut.get("depth_imb") is None else f" · depth {fut['depth_imb']:+.2f}")
+              + ("" if fut.get("vs_vwap_pct") is None else f" · {fut['vs_vwap_pct']:+.2f}% vs VWAP"), "c-teal"),
+    ]
+    st.markdown(f"<div class='oc-cards'>{''.join(cards)}</div>", unsafe_allow_html=True)
 
 
 def _mom_text(mom):
@@ -5748,6 +5846,13 @@ def _render_chain_panel(chain_all, shown, atm, spot, bcol, intraday, n_prev, ste
         table = pd.DataFrame({k: wide[v] for k, v in pick.items()})
         for col in ("CE OI", "PE OI", "CE OI chg", "PE OI chg"):
             table[col] = pd.to_numeric(table[col], errors="coerce").round(0)
+        for side in ("CE", "PE"):
+            by = full[full["type"] == side].set_index("strike")
+            table[f"{side} OI 30m %"] = by["i30_oi_chg_pct"].reindex(wide["Strike"]).values
+            table[f"{side} depth"] = by["depth_imb"].reindex(wide["Strike"]).values
+            table[f"{side} vs VWAP %"] = by["vs_vwap_pct"].reindex(wide["Strike"]).values
+        table = table[["CE LTP", "CE vs VWAP %", "CE depth", "CE OI 30m %", "CE OI", "CE OI chg", "CE Build-up", "Strike",
+                       "PE Build-up", "PE OI chg", "PE OI", "PE OI 30m %", "PE depth", "PE vs VWAP %", "PE LTP"]]
 
         def paint(row):
             styles = [""] * len(row)
@@ -5758,7 +5863,9 @@ def _render_chain_panel(chain_all, shown, atm, spot, bcol, intraday, n_prev, ste
                     styles[i] = "font-weight:700;background:#1d2a3d" + (";color:#60a5fa" if row[name] == atm else "")
             return styles
         st.dataframe(table.style.apply(paint, axis=1).format(
-            {c: "{:,.0f}" for c in ("CE OI", "PE OI", "CE OI chg", "PE OI chg", "Strike")} | {"CE LTP": "{:.2f}", "PE LTP": "{:.2f}"},
+            {c: "{:,.0f}" for c in ("CE OI", "PE OI", "CE OI chg", "PE OI chg", "Strike")}
+            | {"CE LTP": "{:.2f}", "PE LTP": "{:.2f}", "CE OI 30m %": "{:+.1f}", "PE OI 30m %": "{:+.1f}",
+               "CE depth": "{:+.2f}", "PE depth": "{:+.2f}", "CE vs VWAP %": "{:+.1f}", "PE vs VWAP %": "{:+.1f}"},
             na_rep="-"), hide_index=True, width="stretch", height=min(60 + 36 * len(table), 560))
         ce = full[full["type"] == "CE"].set_index("strike")["oi"].fillna(0)
         pe = full[full["type"] == "PE"].set_index("strike")["oi"].fillna(0)
@@ -5768,7 +5875,8 @@ def _render_chain_panel(chain_all, shown, atm, spot, bcol, intraday, n_prev, ste
                           plot_bgcolor="#10141b", font=dict(color="#93a0b4", size=11),
                           legend=dict(orientation="h", y=1.12), yaxis=dict(gridcolor="#222a36"), xaxis=dict(type="category"))
         st.plotly_chart(fig, theme=None, config={"displayModeBar": False}, key=f"oc_chart_{index}")
-        st.caption(f"OI chg is {'since the earlier snapshot' if intraday else 'vs previous close'}. "
+        st.caption(f"OI chg is {'since the earlier snapshot' if intraday else 'vs previous close'}; OI 30m % is vs about 30 minutes ago. "
+                   "Depth = buy minus sell quantity over 5 levels (+1 all buyers, -1 all sellers); VWAP % = premium vs the contract's day average. "
                    "BUY ideas risk the premium paid; this app does not place orders.")
         _render_more_analytics(chain_all, full_chain, view, spot, atm, step, expiry, now_ist, state, index)
 
@@ -5812,7 +5920,7 @@ def render_option_chain_tab(kite_mgr):
         spot_q = None
         if saved:
             _oc_quote_gap(state)
-            quotes = oc.fetch_quotes(kite, cfg["exchange"], saved["df"]["tradingsymbol"].tolist(), [cfg["spot_key"]])
+            quotes = oc.fetch_quotes(kite, cfg["exchange"], saved["df"]["tradingsymbol"].tolist(), [cfg["spot_key"], oc.VIX_KEY])
             spot_q = oc.parse_spot(quotes, index)
         if not saved or not spot_q or not spot_q["ltp"] or abs(spot_q["ltp"] - saved["center"]) > 3 * cfg["step"]:
             _oc_quote_gap(state)
@@ -5824,9 +5932,10 @@ def render_option_chain_tab(kite_mgr):
             saved = {"df": wdf, "atm": atm, "center": atm}
             state["window"][win_key] = saved
             _oc_quote_gap(state)
-            quotes = oc.fetch_quotes(kite, cfg["exchange"], wdf["tradingsymbol"].tolist(), [cfg["spot_key"]])
+            quotes = oc.fetch_quotes(kite, cfg["exchange"], wdf["tradingsymbol"].tolist(), [cfg["spot_key"], oc.VIX_KEY])
             spot_q = oc.parse_spot(quotes, index)
         spot, atm, wdf = spot_q["ltp"], saved["atm"], saved["df"]
+        state["vix"] = oc.parse_vix(quotes)
         all_strikes = sorted(contracts[contracts["expiry"] == expiry]["strike"].unique())
         near = wdf[(wdf["strike"] >= atm - n_prev * cfg["step"]) & (wdf["strike"] <= atm + n_prev * cfg["step"])]
         toks = [int(t) for t in near["instrument_token"]]
@@ -5835,6 +5944,7 @@ def render_option_chain_tab(kite_mgr):
             with st.spinner(f"Loading previous-day open interest for {len(missing)} contracts (once per day)..."):
                 oc.fetch_prev_oi(kite, missing, state["prev_oi"], now_indian().date())
         prev_oi = {t: state["prev_oi"].get((now_indian().date(), t)) for t in toks}
+        _oc_seed_oi(kite, state, index, wdf, atm, cfg["step"], now_indian())
         chain_all = oc.build_chain(wdf, quotes, cfg["exchange"], prev_oi, state["snap"], atm, all_strikes)
     except Exception as e:
         st.error(f"Could not load the option chain: {type(e).__name__}: {str(e)[:200]}")
@@ -5852,6 +5962,7 @@ def render_option_chain_tab(kite_mgr):
     intraday = (basis == "Intraday") and have_int
     bcol = "i_buildup" if intraday else "buildup"
     mom = (state.get("scan", {}).get(index) or {}).get("mom")
+    fut = _oc_futures(kite, index, state, spot, now_ist)
     if index not in oc.CALL_INDICES and now_ist.weekday() < 5 and market_open():      # BANKNIFTY is not scanned in the background
         try:
             _oc_greek_update(state, index, chain_all, spot, atm, cfg["step"], expiry, mom, now_ist)
@@ -5883,8 +5994,12 @@ def render_option_chain_tab(kite_mgr):
         _card("Max pain", fmt(view["max_pain"]), scope_txt + " · theoretical", "c-teal"),
     ]
     st.markdown(f"<div class='oc-cards'>{''.join(cards)}</div>", unsafe_allow_html=True)
+    _render_futures_strip(fut, state, index)
     if basis == "Intraday" and not have_int:
-        st.caption("Intraday build-up needs about 10 minutes of snapshots. Showing the previous-day basis until then.")
+        sd = (state.get("seed_stat") or {}).get(index)
+        st.caption("Intraday build-up needs a reference snapshot 10+ minutes old. "
+                   + (f"Loading today's OI history from Kite: {sd['done']} of {sd['total']} contracts done. " if sd and sd["done"] < sd["total"] else "")
+                   + "Showing the previous-day basis until then.")
     lv = view.get("levels") or {}
     nxt = lambda zs: ", ".join(f"{z['price']:,.0f} ({' + '.join(z['sources'])})" for z in zs[1:])
     if nxt(lv.get("supports", [])) or nxt(lv.get("resistances", [])):
