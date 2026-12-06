@@ -297,8 +297,93 @@ def run_greek_alerts():
     check("bid-ask spread 6%: no alerts", tr5.scan(met_w, S1, t1.timestamp(), "NIFTY", atm_w, step, EXPIRY) == [])
 
 
+# ---------------------------------------------------------------------------------------------- intraday support / resistance
+def run_levels():
+    print("\nIntraday support / resistance (price swings + day / previous-day high-low + OI wall within 1%)")
+    SPOT = 25698.9
+
+    def session(start, closes, wick=2.0):
+        return mk(closes, start=start, wick=wick)
+
+    def ramp(points, bars_each=10):
+        """closes moving in straight segments through `points`, bars_each candles per segment."""
+        out = [points[0]]
+        for a, b in zip(points, points[1:]):
+            out += [a + (b - a) * (i + 1) / bars_each for i in range(bars_each)]
+        return out
+
+    # previous session (4 Dec): swing low ~25,468 (wick), high ~25,800.  Today (7 Dec): dips to ~25,553, back to spot.
+    prev = session("2026-12-04 09:15", ramp([25650, 25800, 25470, 25700]))
+    today = session("2026-12-07 09:15", ramp([25700, 25555, 25720, 25698.9], 12))
+    candles = prev + today
+    now = at(candles)
+    lows_prev, highs_prev = min(r["low"] for r in prev), max(r["high"] for r in prev)
+    lows_today, highs_today = min(r["low"] for r in today), max(r["high"] for r in today)
+
+    # 1. OI wall only (no candles): the wall inside 1% is the level; the 4% wall (25,000) is not an intraday level
+    lv = oc.intraday_levels([], SPOT, now, oi_support=25550, oi_resistance=25800)
+    check("no candles: support = OI wall 25,550, resistance = 25,800",
+          lv["support"]["price"] == 25550 and lv["support"]["sources"] == ["OI wall"] and lv["resistance"]["price"] == 25800,
+          f"{lv['support']['gap_pct']:.2f}% / {lv['resistance']['gap_pct']:.2f}%")
+    lv = oc.intraday_levels([], SPOT, now, oi_support=25000, oi_resistance=26000)
+    check("OI wall 2.7% away (25,000) is beyond the 1.5% intraday limit: no support; 26,000 (1.2%) is still inside it",
+          lv["support"] is None and lv["resistance"] is not None and abs(lv["resistance"]["gap_pct"] - 1.17) < 0.01,
+          f"resistance gap {lv['resistance']['gap_pct']:.2f}%")
+    lv = oc.intraday_levels([], SPOT, now, oi_support=25698.0, oi_resistance=25699.5)
+    check("a level within 0.05% of spot is not actionable", lv["support"] is None and lv["resistance"] is None)
+
+    # 2. with candles
+    lv = oc.intraday_levels(candles, SPOT, now, oi_support=25550, oi_resistance=25800)
+    sup, res = lv["support"], lv["resistance"]
+    print("   -> support", {k: (round(v, 1) if isinstance(v, float) else v) for k, v in sup.items()})
+    print("   -> resistance", {k: (round(v, 1) if isinstance(v, float) else v) for k, v in res.items()})
+    check("nearest support merges today's swing low with the 25,550 OI wall (confluence of 2 sources)",
+          "OI wall" in sup["sources"] and "swing low" in sup["sources"] and sup["strength"] >= 2
+          and abs(sup["price"] - (lows_today + 25550) / 2) < 25, f"{sup['price']:.1f} {sup['sources']}")
+    check("support sits below spot, within 1.5%, and its gap is measured from spot",
+          sup["price"] < SPOT and sup["gap_pct"] <= oc.LEVEL_MAX_PCT and abs(sup["gap_pct"] - (SPOT - sup["price"]) / SPOT * 100) < 1e-9)
+    check("a lower support follows: previous-day low",
+          any(abs(z["price"] - lows_prev) < 30 and "prev day low" in z["sources"] for z in lv["supports"]), str([round(z["price"]) for z in lv["supports"]]))
+    check("resistance includes the previous-day high (25,800) and is above spot",
+          res["price"] > SPOT and any(abs(z["price"] - highs_prev) < 30 and "prev day high" in z["sources"] for z in lv["resistances"]),
+          str([(round(z["price"]), z["sources"]) for z in lv["resistances"]]))
+    check("zones are sorted nearest first and never more than 3",
+          all(a["gap_pct"] <= b["gap_pct"] for a, b in zip(lv["supports"], lv["supports"][1:])) and len(lv["supports"]) <= 3)
+
+    # 3. merging: 0.05% apart is one zone, 0.3% apart stays two
+    zones = oc._level_zones([(25500.0, "swing low"), (25512.0, "OI wall"), (25600.0, "day low")])
+    check("25,500 and 25,512 (0.05%) merge; 25,600 stays separate", len(zones) == 2 and zones[0]["touches"] == 2 and zones[0]["strength"] == 2)
+
+    # 4. apply_levels and the major wall stay out of the way
+    view = {"support": 25550.0, "resistance": 25800.0, "major_support": 25000.0}
+    oc.apply_levels(view, lv)
+    check("apply_levels sets support_level / resistance_level and keeps the OI wall strikes untouched",
+          view["support_level"] == round(sup["price"], 1) and view["resistance_level"] == round(res["price"], 1)
+          and view["support"] == 25550.0 and view["major_support"] == 25000.0)
+
+    # 5. the call checks use the zones: room to run and the index stop
+    chain, atm = synth_chain(SPOT, dt.datetime(2026, 12, 7, 11, 0))
+    mom = {"direction": "BULLISH", "roc_pct": 0.3, "ext_pct": 0.1, "orb_break": "above"}
+    near = {"direction": "BULLISH", "strength": "Moderate", "pcr": 1.1, "support": 25550.0, "resistance": 25800.0,
+            "resistance_zone": {"price": SPOT + 0.10 * SPOT / 100, "sources": ["swing high"]}, "support_zone": {"price": 25550.0, "sources": ["OI wall"]}}
+    r1 = oc.research(near, chain, SPOT, atm, mom)
+    room1 = next(c for c in r1["checks"] if c["label"] == "Room to run")
+    check("resistance only 0.10% away: Room to run FAILS (needs 0.25%)", not room1["ok"], room1["detail"])
+    far = dict(near, resistance_zone={"price": SPOT * 1.006, "sources": ["prev day high"]})
+    room2 = next(c for c in oc.research(far, chain, SPOT, atm, mom)["checks"] if c["label"] == "Room to run")
+    check("resistance 0.60% away: Room to run passes and names the source", room2["ok"] and "prev day high" in room2["detail"], room2["detail"])
+    old_style = dict(near, resistance_zone=None, resistance=26000.0)
+    room3 = next(c for c in oc.research(old_style, chain, SPOT, atm, mom)["checks"] if c["label"] == "Room to run")
+    check("no zone: falls back to the OI wall", room3["ok"] and "OI wall" in room3["detail"], room3["detail"])
+    inv = oc._index_invalidation("BULLISH", SPOT, 25550.0, 25800.0)
+    check("bullish index stop = the nearby support (25,550), not a far wall", inv == 25550.0)
+    inv = oc._index_invalidation("BULLISH", SPOT, 25690.0, 25800.0)
+    check("support closer than 0.15% is pushed out to 0.15% below spot", abs(inv - SPOT * (1 - 0.0015)) < 1e-6, f"{inv:.2f}")
+
+
 if __name__ == "__main__":
     run_fib()
     run_greek_maths()
     run_greek_alerts()
+    run_levels()
     print(f"\n{sum(PASS)}/{len(PASS)} checks passed")
