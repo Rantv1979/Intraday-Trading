@@ -5,6 +5,9 @@ Data used (all from Kite):
   kite.instruments("NFO"/"BFO")        -> contracts, strikes, expiries, lot sizes
   kite.quote([...])                    -> LTP, OI, volume, previous close (ONE call for the whole window)
   kite.historical_data(..., oi=True)   -> previous-day closing OI (cached once per day per contract)
+  kite.historical_data(5minute, oi=True) -> today's intraday OI history of options and index futures (seeds the build-up
+                                          reference so "OI vs 30 minutes ago" works from the first refresh)
+  index futures (FUT)                   -> price / OI build-up and basis (analysis only, recorded on each call, never a gate)
 
 OI build-up (applied to each option contract's premium and OI):
   premium up   + OI up   = Long Build-up      premium down + OI up   = Short Build-up
@@ -446,6 +449,15 @@ class SnapshotStore:
         while rows and now - rows[0][0] > self.max_age_s:
             rows.pop(0)
 
+    def seed(self, token, bars, now=None):
+        """Insert (epoch_time, premium, OI) bars from Kite's 5-minute OI history BEFORE live snapshots, so a 10 / 30 minute
+        reference exists from the moment the app opens (and after a restart). Live snapshots win on the same timestamp."""
+        now = time.time() if now is None else now
+        live = {r[0]: r for r in self.data.get(int(token), [])}
+        merged = {b[0]: b for b in bars if now - b[0] <= self.max_age_s}
+        merged.update(live)
+        self.data[int(token)] = [merged[k] for k in sorted(merged)]
+
     def reference(self, token, now=None, min_age_s=600):
         """Most recent snapshot at least `min_age_s` old; else None (not enough history yet)."""
         now = time.time() if now is None else now
@@ -454,6 +466,236 @@ class SnapshotStore:
             if now - ts >= min_age_s:
                 best = (ts, ltp, oi)
         return best
+
+
+# ----------------------------------------------------------------------------------------------- intraday OI history (2.4)
+SEED_BUDGET_S = 3.0          # at most this long per refresh is spent on historical calls; the rest is fetched on later refreshes
+SEED_RETRY_S = 120           # a contract whose history came back empty / failed is retried after this long
+LONG_REF_S = 1800            # the "30 minutes ago" reference
+_SEED_FAILED = {}
+
+
+def _bar_end_ts(candle):
+    """Epoch seconds at which a 5-minute candle CLOSED (Kite's candle date is its start)."""
+    d = pd.to_datetime(candle["date"])
+    if d.tzinfo is None:
+        d = d.tz_localize("Asia/Kolkata")
+    return d.timestamp() + 300
+
+
+def fetch_intraday_oi(kite, token, now, interval="5minute"):
+    """Today's 5-minute candles WITH open interest for one contract (one historical call). Oldest first."""
+    start = dt.datetime.combine(now.date(), dt.time(9, 0))
+    end = now.replace(tzinfo=None) if getattr(now, "tzinfo", None) else now
+    rows = kite.historical_data(int(token), start, end, interval, oi=True)
+    return [r for r in (rows or []) if r.get("close") is not None and r.get("oi") is not None]
+
+
+def closed_bars(candles, now_ts):
+    """[(close_time, close, oi)] of candles that have finished, today only (the forming candle is excluded)."""
+    out = []
+    for c in candles or []:
+        try:
+            ts = _bar_end_ts(c)
+        except Exception:
+            continue
+        if ts <= now_ts and c.get("close") is not None and c.get("oi") is not None:
+            out.append((ts, float(c["close"]), float(c["oi"])))
+    return out
+
+
+def seed_intraday_oi(kite, tokens, store, cache, now, budget_s=SEED_BUDGET_S, pause=0.36):
+    """Fill `store` (SnapshotStore) with today's 5-minute premium/OI history of `tokens` (nearest-to-ATM first).
+    Kite allows ~3 historical calls a second, so each call spends at most `budget_s`; the remaining contracts are done on
+    later refreshes and each contract is fetched once per day (`cache` = {(date, token): epoch}). Never raises.
+    Returns {'done', 'pending', 'failed'} counts for the tokens asked."""
+    today = now.date()
+    now_ts = now.timestamp()
+    deadline = time.time() + budget_s
+    last_call = 0.0
+    failed = 0
+    for tok in tokens:
+        key = (today, int(tok))
+        if key in cache:
+            continue
+        if time.time() >= deadline:
+            break
+        if time.time() - _SEED_FAILED.get(key, 0.0) < SEED_RETRY_S:
+            failed += 1
+            continue
+        wait = pause - (time.time() - last_call)
+        if wait > 0:
+            time.sleep(wait)
+        try:
+            bars = closed_bars(fetch_intraday_oi(kite, tok, now), now_ts)
+            last_call = time.time()
+            if bars:
+                store.seed(tok, bars, now_ts)
+                cache[key] = time.time()
+            else:                                  # market just opened / nothing yet: look again soon, do not mark done
+                _SEED_FAILED[key] = time.time()
+                failed += 1
+        except Exception:
+            last_call = time.time()
+            _SEED_FAILED[key] = time.time()
+            failed += 1
+    done = sum(1 for t in tokens if (today, int(t)) in cache)
+    return {"done": done, "pending": len(tokens) - done - failed if len(tokens) - done - failed > 0 else 0, "failed": failed}
+
+
+# ----------------------------------------------------------------------------------------------- index futures (2.4)
+FUT_PRICE_BAND_PCT = 0.10    # futures price moves smaller than this are flat (futures are far less volatile than options)
+FUT_OI_BAND_PCT = 0.20       # futures OI moves smaller than this are unchanged
+FUT_LOOKBACK_MIN = 30        # intraday build-up is measured against the 5-minute bar closest to this many minutes ago
+FUT_MIN_AGE_MIN = 10         # fallback: the oldest bar at least this old (early in the session)
+FUT_ROLL_DAYS = 2            # within this many days of expiry, near + next month OI are added (traders are rolling over)
+FUT_CACHE_S = 30
+
+_FUT_DIR = {"Long Build-up": +1, "Short Covering": +1, "Short Build-up": -1, "Long Unwinding": -1}
+
+
+def classify_fut(price_chg_pct, oi_chg_pct, price_band=FUT_PRICE_BAND_PCT, oi_band=FUT_OI_BAND_PCT):
+    """Same four labels as options, with futures-sized bands."""
+    if price_chg_pct is None or oi_chg_pct is None or pd.isna(price_chg_pct) or pd.isna(oi_chg_pct):
+        return "n/a"
+    if abs(price_chg_pct) < price_band or abs(oi_chg_pct) < oi_band:
+        return "No clear build"
+    if price_chg_pct > 0:
+        return "Long Build-up" if oi_chg_pct > 0 else "Short Covering"
+    return "Short Build-up" if oi_chg_pct > 0 else "Long Unwinding"
+
+
+def load_futures(kite, index):
+    """Upcoming futures of the index, nearest expiry first: [{'symbol','token','expiry','lot'}]. Raises on API failure."""
+    cfg = INDEX_CONFIG[index]
+    df = pd.DataFrame(kite.instruments(cfg["exchange"]))
+    if df.empty:
+        return []
+    df = df[(df["name"] == cfg["name"]) & (df["instrument_type"] == "FUT")].copy()
+    if df.empty:
+        return []
+    df["expiry"] = pd.to_datetime(df["expiry"]).dt.date
+    df = df.sort_values("expiry")
+    return [{"symbol": r["tradingsymbol"], "token": int(r["instrument_token"]), "expiry": r["expiry"],
+             "lot": int(r.get("lot_size") or 0)} for _, r in df.iterrows()]
+
+
+def pick_futures(futs, today, n=2):
+    return [f for f in (futs or []) if f["expiry"] >= today][:n]
+
+
+def _bars_by_ts(candles, now_ts):
+    return {round(b[0]): b for b in closed_bars(candles, now_ts)}
+
+
+def futures_view(spot, futs, quotes, exchange, prev_oi, candles, now, lookback_min=FUT_LOOKBACK_MIN):
+    """Index-futures build-up, the cleaner read of what big players are doing.
+    futs     : pick_futures() result, [near, next?]
+    quotes   : kite.quote() result containing f"{exchange}:{symbol}"
+    prev_oi  : {token: previous-day closing OI or None}
+    candles  : {token: today's 5-minute candles with OI (fetch_intraday_oi)}
+    Returns a dict (always) with 'status' VALID / MISSING; analysis only, it never changes a call."""
+    out = {"status": "MISSING", "reason": None, "direction": "NEUTRAL", "label": "n/a"}
+    if not futs:
+        out["reason"] = "no futures contract found"
+        return out
+    near = futs[0]
+    nxt = futs[1] if len(futs) > 1 else None
+    qn = quotes.get(f"{exchange}:{near['symbol']}") or {}
+    ltp, oi = qn.get("last_price"), qn.get("oi")
+    prev_close = (qn.get("ohlc") or {}).get("close")
+    if not (_is_positive_number(ltp) and oi is not None and _is_nonnegative_number(oi)):
+        out["reason"] = "Kite sent no price / OI for the futures"
+        return out
+    now_ts = now.timestamp()
+    dte = (near["expiry"] - now.date()).days
+    qx = (quotes.get(f"{exchange}:{nxt['symbol']}") or {}) if nxt else {}
+    combined = bool(nxt) and dte <= FUT_ROLL_DAYS and qx.get("oi") is not None
+    cur_oi = float(oi) + (float(qx["oi"]) if combined else 0.0)
+    base = prev_oi.get(near["token"])
+    if combined:
+        bx = prev_oi.get(nxt["token"])
+        base = (base + bx) if base is not None and bx is not None else None
+    price_chg = _pct(float(ltp), prev_close)
+    oi_chg_pct = _pct(cur_oi, base)
+    day_label = classify_fut(price_chg, oi_chg_pct, PRICE_BAND_PCT, OI_BAND_PCT)
+    # intraday: compare with the 5-minute bar closest to `lookback_min` minutes ago
+    nb = _bars_by_ts((candles or {}).get(near["token"]), now_ts)
+    if combined:
+        xb = _bars_by_ts((candles or {}).get(nxt["token"]), now_ts)
+        nb = {k: (v[0], v[1], v[2] + xb[k][2]) for k, v in nb.items() if k in xb}
+    bars = [nb[k] for k in sorted(nb)]
+    ref = next((b for b in reversed(bars) if now_ts - b[0] >= lookback_min * 60), None)
+    if ref is None:
+        ref = next((b for b in reversed(bars) if now_ts - b[0] >= FUT_MIN_AGE_MIN * 60), None)
+    i_price = i_oi_pct = i_oi = i_min = None
+    i_label = "n/a"
+    if ref:
+        i_min = (now_ts - ref[0]) / 60
+        i_price, i_oi_pct, i_oi = _pct(float(ltp), ref[1]), _pct(cur_oi, ref[2]), cur_oi - ref[2]
+        i_label = classify_fut(i_price, i_oi_pct)
+    use_int = i_label != "n/a"
+    label = i_label if use_int else day_label
+    sign = _FUT_DIR.get(label, 0)
+    spot_ok = _is_positive_number(spot)
+    basis = float(ltp) - float(spot) if spot_ok else None
+    nxt_oi = qx.get("oi")
+    roll_pct = (float(nxt_oi) / (float(oi) + float(nxt_oi)) * 100) if nxt_oi is not None and (float(oi) + float(nxt_oi)) > 0 else None
+    out.update({
+        "status": "VALID", "reason": None, "symbol": near["symbol"], "expiry": near["expiry"], "lot": near["lot"],
+        "dte": dte, "combined_expiries": combined, "ltp": float(ltp), "prev_close": prev_close, "price_chg_pct": price_chg,
+        "oi": cur_oi, "prev_oi": base, "oi_chg": (cur_oi - base) if base is not None else None, "oi_chg_pct": oi_chg_pct,
+        "volume": qn.get("volume"), "oi_day_high": qn.get("oi_day_high"), "oi_day_low": qn.get("oi_day_low"),
+        "day_buildup": day_label, "i_minutes": i_min, "i_price_chg_pct": i_price, "i_oi_chg_pct": i_oi_pct, "i_oi_chg": i_oi,
+        "i_buildup": i_label, "label": label, "basis_used": "intraday" if use_int else "previous day",
+        "direction": "BULLISH" if sign > 0 else "BEARISH" if sign < 0 else "NEUTRAL",
+        "basis": basis, "basis_pct": (basis / float(spot) * 100) if basis is not None else None,
+        "rollover_pct": roll_pct, "history_bars": len(bars),
+        "avg_price": qn.get("average_price"), "depth_imb": depth_imbalance(qn),
+        "vs_vwap_pct": _pct(float(ltp), qn.get("average_price")) if _is_positive_number(qn.get("average_price")) else None,
+    })
+    return out
+
+
+def futures_text(fv):
+    """One-line summary for a card / log."""
+    if not fv or fv.get("status") != "VALID":
+        return (fv or {}).get("reason") or "no futures data"
+    parts = [f"{fv['label']} ({fv['basis_used']})"]
+    if fv.get("i_oi_chg_pct") is not None:
+        parts.append(f"{fv['i_minutes']:.0f}m: price {fv['i_price_chg_pct']:+.2f}%, OI {fv['i_oi_chg_pct']:+.2f}%")
+    if fv.get("oi_chg_pct") is not None:
+        parts.append(f"day OI {fv['oi_chg_pct']:+.2f}%")
+    if fv.get("basis") is not None:
+        parts.append(f"basis {fv['basis']:+,.1f} ({fv['basis_pct']:+.2f}%)")
+    if fv.get("depth_imb") is not None:
+        parts.append(f"depth {fv['depth_imb']:+.2f}")
+    return " · ".join(parts)
+
+
+# ----------------------------------------------------------------------------------------------- quote extras + VIX (2.5)
+VIX_KEY = "NSE:INDIA VIX"
+VIX_LOW, VIX_HIGH = 13.0, 18.0      # regime bands (an assumption: adjust to your own reading of India VIX)
+DEPTH_IMB_BAND = 0.25               # |imbalance| above this counts as buy-side / sell-side pressure
+
+
+def depth_imbalance(q):
+    """(buy qty - sell qty) / (buy + sell) over the 5 depth levels, -1..+1. None when depth is empty."""
+    d = (q or {}).get("depth") or {}
+    b = sum(float(x.get("quantity") or 0) for x in (d.get("buy") or []))
+    a = sum(float(x.get("quantity") or 0) for x in (d.get("sell") or []))
+    return (b - a) / (b + a) if (b + a) > 0 else None
+
+
+def parse_vix(quotes):
+    """India VIX from a quote response that included VIX_KEY: {'ltp','change_pct','regime','data_quality'}."""
+    q = (quotes or {}).get(VIX_KEY) or {}
+    ltp, prev = q.get("last_price"), (q.get("ohlc") or {}).get("close")
+    if not _is_positive_number(ltp):
+        return {"ltp": None, "change_pct": None, "regime": "n/a", "data_quality": "MISSING"}
+    regime = "LOW (premium cheap)" if ltp < VIX_LOW else "HIGH (premium expensive)" if ltp > VIX_HIGH else "NORMAL"
+    return {"ltp": float(ltp), "change_pct": _pct(float(ltp), prev) if _is_positive_number(prev) else None,
+            "regime": regime, "data_quality": "VALID"}
 
 
 # ----------------------------------------------------------------------------------------------- chain build
@@ -476,6 +718,9 @@ def build_chain(contracts_window, quotes, exchange, prev_oi, snapshots, atm, all
         ref = snapshots.reference(c["instrument_token"], now)
         i_price = _pct(ltp, ref[1]) if ref else None
         i_oi_pct = _pct(oi, ref[2]) if ref else None
+        ref30 = snapshots.reference(c["instrument_token"], now, LONG_REF_S)
+        i30_price = _pct(ltp, ref30[1]) if ref30 else None
+        i30_oi_pct = _pct(oi, ref30[2]) if ref30 else None
         depth = q.get("depth") or {}
         buy = depth.get("buy") or []
         sell = depth.get("sell") or []
@@ -484,6 +729,8 @@ def build_chain(contracts_window, quotes, exchange, prev_oi, snapshots, atm, all
         spread_pct = ((ask - bid) / ((ask + bid) / 2) * 100
                       if _is_positive_number(bid) and _is_positive_number(ask) and ask >= bid else None)
         quote_ts = q.get("timestamp") or q.get("last_trade_time")
+        avg_px = q.get("average_price")
+        vs_vwap = _pct(ltp, avg_px) if _is_positive_number(ltp) and _is_positive_number(avg_px) else None
         quote_age_s = None
         if quote_ts is not None:
             try:
@@ -509,6 +756,10 @@ def build_chain(contracts_window, quotes, exchange, prev_oi, snapshots, atm, all
             "i_price_chg_pct": i_price, "i_oi_chg_pct": i_oi_pct,
             "i_oi_chg": (oi - ref[2]) if ref and oi is not None and ref[2] is not None else None,
             "i_buildup": classify_buildup(i_price, i_oi_pct),
+            "avg_price": avg_px, "vs_vwap_pct": vs_vwap, "depth_imb": depth_imbalance(q),
+            "oi_day_high": q.get("oi_day_high"), "oi_day_low": q.get("oi_day_low"),
+            "total_buy_qty": q.get("buy_quantity"), "total_sell_qty": q.get("sell_quantity"),
+            "i30_oi_chg_pct": i30_oi_pct, "i30_buildup": classify_buildup(i30_price, i30_oi_pct),
             "moneyness": moneyness(float(c["strike"]), c["instrument_type"], atm, all_strikes),
         })
     return pd.DataFrame(rows)
@@ -995,7 +1246,7 @@ class SignalBook:
                 "open": len(self.open_calls())}
 
     # ---- issuing a call
-    def maybe_issue(self, index, expiry, view, chain, spot, atm, step, now, mom=None, peer_dir=None):
+    def maybe_issue(self, index, expiry, view, chain, spot, atm, step, now, mom=None, peer_dir=None, fut=None, vix=None):
         """Returns the new call dict, or None. Call after analyze(). `mom` is momentum_view() of the index and
         `peer_dir` the momentum direction of the other index. A call needs the whole research() to pass."""
         ts = now.timestamp()
@@ -1046,11 +1297,20 @@ class SignalBook:
             "score": None if view["score"] is None else round(float(view["score"]), 2),
             "why": (f"Momentum {'up' if direction == 'BULLISH' else 'down'} {roc:+.2f}% in 15 min, "
                     f"{res['ok']}/{res['total']} checks passed; levels {view.get('support_level') or view.get('support') or 0:,.0f}-{view.get('resistance_level') or view.get('resistance') or 0:,.0f}"),
+            "vix": (vix or {}).get("ltp"), "vix_chg_pct": None if (vix or {}).get("change_pct") is None else round(float(vix["change_pct"]), 2),
+            "atm_vs_vwap_pct": None, "atm_depth_imb": None,
+            "fut_label": (fut or {}).get("label") if (fut or {}).get("status") == "VALID" else None,
+            "fut_dir": (fut or {}).get("direction") if (fut or {}).get("status") == "VALID" else None,
+            "fut_basis_pct": None if (fut or {}).get("basis_pct") is None else round(float(fut["basis_pct"]), 3),
+            "fut_i_oi_chg_pct": None if (fut or {}).get("i_oi_chg_pct") is None else round(float(fut["i_oi_chg_pct"]), 3),
             "checks": res["checks"],
             "checks_txt": " | ".join(f"{'OK' if c['ok'] else 'NO'} {c['label']}: {c['detail']}" for c in res["checks"]),
             "status": "OPEN", "t1_hit": False, "sl_now": round(entry - r_amt, 2),
             "high": entry, "last_ltp": entry, "exit_price": None, "exit_time": None, "pnl_per_lot": None,
         }
+        for k_, c_ in (("atm_vs_vwap_pct", "vs_vwap_pct"), ("atm_depth_imb", "depth_imb")):
+            v_ = row.get(c_)
+            sig[k_] = round(float(v_), 3) if _num(v_) else None
         self.signals.append(sig)
         self._last_call_ts[index] = ts
         self._save()
@@ -1500,7 +1760,7 @@ class GreekAlertTracker:
 
 
 # ----------------------------------------------------------------------------------------------- module contract
-MODULE_VERSION = "2.3.0"
+MODULE_VERSION = "2.5.0"
 PAPER_ONLY = True
 ORDER_EXECUTION_ENABLED = False
 
@@ -1510,4 +1770,5 @@ def module_health():
             "order_execution_enabled": ORDER_EXECUTION_ENABLED,
             "analytics": ["full_expiry_pcr", "max_pain", "oi_concentration", "data_quality",
                           "model_iv_greeks", "paper_performance",
-                          "fib50_reversal", "greek_alerts", "one_lot_plan", "intraday_levels"]}
+                          "fib50_reversal", "greek_alerts", "one_lot_plan", "intraday_levels",
+                          "futures_buildup", "intraday_oi_history", "india_vix", "quote_extras"]}
