@@ -42,6 +42,7 @@ import traceback
 from datetime import timedelta
 import threading
 import backtest_gate as bg      # pre-trade backtest gate (pure maths, unit tested)
+import backtest as bt         # replay backtest of the option-call strategy on Kite history (paper only)
 import option_chain as oc      # NIFTY / SENSEX / BANKNIFTY option-chain analytics from Kite
 import hedge as hg             # index-option hedge structures and calendar spread
 
@@ -5828,6 +5829,65 @@ def _render_more_analytics(window, full, view, spot, atm, step, expiry, now_ist,
         st.caption(f"IV / Greeks unavailable: {type(e).__name__}: {str(e)[:100]}")
 
 
+def _bt_worker(kite, box, params):
+    """Runs the replay in a background thread so the 30 s auto-refresh cannot interrupt it. Touches only `box` (a plain dict)."""
+    try:
+        box["result"] = bt.run_backtest(kite, tuple(oc.CALL_INDICES), params["days"], params["max_dte"], 0, params["confirm"],
+                                        True, progress=lambda t: box.__setitem__("progress", t), stop=lambda: box.get("cancel", False))
+        box["status"] = "done"
+    except Exception as e:
+        box["status"], box["error"] = "error", f"{type(e).__name__}: {str(e)[:200]}"
+
+
+def _render_backtest_panel(state, kite):
+    """Replay of the live strategy on Kite history: trades, wins, losses and CSV downloads. Paper only."""
+    import threading
+    box = state.setdefault("bt", {"status": "idle"})
+    st.caption("Replays the live rules (momentum + option chain checks, 25% stop, T1/T2, reversals, 3:00 PM exit, costs) on Kite's "
+               "5-minute history. Kite lists only live contracts, so past days use the nearest still-listed expiry and the sample "
+               "is short: read it as indicative, not proof. No orders are placed.")
+    c1, c2, c3 = st.columns(3)
+    days = c1.number_input("Trading days", 3, 30, 10, key="bt_days")
+    max_dte = c2.number_input("Max days to expiry", 1, 30, 7, key="bt_dte", help="Days further from expiry than this are skipped.")
+    confirm = c3.radio("Entry confirmation", ["next-bar", "immediate"], horizontal=True, key="bt_conf",
+                       help="next-bar waits one more 5-minute bar after the checks pass (closest to the live 60 s rule).")
+    running = box.get("status") == "running"
+    if st.button("Cancel" if running else "▶ Run backtest", key="bt_run", type="primary"):
+        if running:
+            box["cancel"] = True
+        else:
+            box.clear()
+            box.update(status="running", progress="starting", started=time.time())
+            threading.Thread(target=_bt_worker, args=(kite, box, {"days": int(days), "max_dte": int(max_dte), "confirm": confirm}),
+                             daemon=True).start()
+            running = True
+    if running:
+        st.info(f"Running: {box.get('progress')} · {time.time() - box.get('started', time.time()):.0f}s (keeps going in the background; the page refreshes itself)")
+        return
+    if box.get("status") == "error":
+        st.error(f"Backtest failed: {box.get('error')}")
+        return
+    res = box.get("result")
+    if not res:
+        return
+    st.success(bt.summary_text(res))
+    s = res["summary"]
+    if s.get("trades"):
+        m = st.columns(5)
+        m[0].metric("Trades", s["trades"]); m[1].metric("Wins", s["wins"]); m[2].metric("Losses", s["losses"])
+        m[3].metric("Win rate", f"{s['win_rate_pct']:.1f}%"); m[4].metric("Net P&L / lot", f"{s['net_pnl_per_lot']:+,.0f}")
+    for title, key in (("By index", "by_index"), ("By exit reason", "by_exit"), ("By day", "by_day"), ("Data coverage", "coverage")):
+        if not res[key].empty:
+            st.markdown(f"**{title}**")
+            st.dataframe(res[key], hide_index=True, width="stretch")
+    for n in res["notes"]:
+        st.caption(n)
+    if not res["trades"].empty:
+        st.download_button("⬇ Trades CSV", res["trades"].to_csv(index=False).encode("utf-8"), "backtest_trades.csv", "text/csv", key="bt_dl1")
+        summ = pd.DataFrame([(k, v) for k, v in s.items()] + [(f"param.{k}", v) for k, v in res["params"].items()], columns=["metric", "value"])
+        st.download_button("⬇ Summary CSV", summ.to_csv(index=False).encode("utf-8"), "backtest_summary.csv", "text/csv", key="bt_dl2")
+
+
 def _render_chain_panel(chain_all, shown, atm, spot, bcol, intraday, n_prev, step, index, full_chain, view, expiry, now_ist, state):
     """Compact chain plus the full table, OI chart and analytics. Shown only after the Option Chain button is clicked."""
     st.markdown(_chain_html(shown, atm, spot, bcol), unsafe_allow_html=True)
@@ -6014,8 +6074,8 @@ def render_option_chain_tab(kite_mgr):
     panel = state.get("panel")
     fib_live = sum(1 for v in (state.get("fib") or {}).values() if v.get("status") == "REVERSAL")
     buttons = [("chain", "🔗 Option Chain"), ("fib", "🧭 Fib 0.50" + (f" · {fib_live} live" if fib_live else "")),
-               ("hedge", "🛡️ Hedge"), ("calendar", "📅 Calendar")]
-    for col, (key, label) in zip(st.columns(4), buttons):
+               ("hedge", "🛡️ Hedge"), ("calendar", "📅 Calendar"), ("backtest", "📊 Backtest")]
+    for col, (key, label) in zip(st.columns(5), buttons):
         if col.button(label, key=f"oc_btn_{key}", type="primary" if panel == key else "secondary", width="stretch"):
             state["panel"] = panel = None if panel == key else key
     st.caption("Click a button to open it, click again to close. Nothing is ordered; Kite is asked for extra prices only while the Hedge or Calendar panel is open.")
@@ -6024,6 +6084,8 @@ def render_option_chain_tab(kite_mgr):
             _render_chain_panel(chain_all, shown, atm, spot, bcol, intraday, n_prev, cfg["step"], index, full_chain, view, expiry, now_ist, state)
         elif panel == "fib":
             _render_fib_panel(state, kite, now_ist, index, chain_all, atm)
+        elif panel == "backtest":
+            _render_backtest_panel(state, kite)
         elif panel in ("hedge", "calendar"):
             (_render_hedge if panel == "hedge" else _render_calendar)(state, kite, index, chain_all, spot, atm, cfg["step"], view,
                                                                       expiry, contracts, expiries, now_ist)
