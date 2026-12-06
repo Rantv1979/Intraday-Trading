@@ -5030,6 +5030,7 @@ def _oc_scan_index(kite, index, state, now_ist):
     full = _oc_full_chain(kite, index, expiry, contracts, state, atm, now_ist)
     view = oc.analyze(chain, spot, spot_q["change_pct"], atm, cfg["step"], full_chain=full)
     mom = _oc_momentum(kite, index, spot_q.get("token"), state, now_ist)
+    _oc_apply_levels(kite, state, index, view, spot, now_ist)
     try:
         _oc_greek_update(state, index, chain, spot, atm, cfg["step"], expiry, mom, now_ist)
     except Exception as e:
@@ -5088,6 +5089,30 @@ def _oc_index_candles(kite, index, state, now_ist):
     return hit[1], hit[2]
 
 
+def _oc_apply_levels(kite, state, index, view, spot, now_ist):
+    """Add the intraday support / resistance zones (swings, day / previous-day high-low and the +/-1% OI wall) to `view`.
+    Uses the cached 5-minute candles; with none, the OI walls alone are used."""
+    try:
+        candles, _err = _oc_index_candles(kite, index, state, now_ist)
+    except Exception:
+        candles = []
+    return oc.apply_levels(view, oc.intraday_levels(candles, spot, now_ist, view.get("support"), view.get("resistance")))
+
+
+def _level_sub(view, side):
+    """Small text under the Support / Resistance card: what the level is, how far, and the positional wall for context."""
+    z = view.get(f"{side}_zone")
+    word = "below" if side == "support" else "above"
+    if z:
+        txt = f"{' + '.join(z['sources'])} · {z['gap_pct']:.2f}% {word}"
+    else:
+        txt = f"top {'PE' if side == 'support' else 'CE'} OI within {oc.WALL_RANGE_PCT:.0f}% of spot"
+    shown, major = (z["price"] if z else view.get(side)), view.get(f"major_{side}")
+    if major and shown and abs(major - shown) >= 1:
+        txt += f" · major {major:,.0f}"
+    return txt
+
+
 def _oc_greek_update(state, index, chain, spot, atm, step, expiry, mom, now_ist):
     """Record the Greeks of ATM +/- GREEK_STRIKES and look for strikes whose |delta| and gamma are both rising.
     New alerts are queued for a toast; the full list is kept in state['greek'][index] for the table."""
@@ -5128,6 +5153,10 @@ def _oc_fib_refresh(kite, state, now_ist, force=False):
             levels["OI support"] = sv["support"]
         if sv.get("resistance"):
             levels["OI resistance"] = sv["resistance"]
+        if sv.get("support_level"):
+            levels["Support zone"] = sv["support_level"]
+        if sv.get("resistance_level"):
+            levels["Resistance zone"] = sv["resistance_level"]
         view = oc.fib_reversal_view(candles, now_ist, levels or None)
         fib[index] = view
         if view["status"] == "REVERSAL":
@@ -5818,6 +5847,7 @@ def render_option_chain_tab(kite_mgr):
     view = oc.analyze(chain_all, spot, spot_q["change_pct"], atm, cfg["step"], full_chain=full_chain)
     book = state["book"]
     now_ist = now_indian()
+    _oc_apply_levels(kite, state, index, view, spot, now_ist)
     have_int = view["intraday_score"] is not None
     intraday = (basis == "Intraday") and have_int
     bcol = "i_buildup" if intraday else "buildup"
@@ -5847,14 +5877,18 @@ def render_option_chain_tab(kite_mgr):
     cards = [
         _card(index, f"{spot:,.2f}", "n/a" if chg is None else f"{chg:+.2f}% today", "c-blue"),
         _card("ATM strike", f"{atm:,.0f}", f"step {cfg['step']}", "c-purple"),
-        _card("Support", fmt(view["support"]), f"top PE OI within {oc.WALL_RANGE_PCT:.0f}% of spot", "c-green"),
-        _card("Resistance", fmt(view["resistance"]), f"top CE OI within {oc.WALL_RANGE_PCT:.0f}% of spot", "c-red"),
+        _card("Support", fmt(view.get("support_level") or view["support"]), _level_sub(view, "support"), "c-green"),
+        _card("Resistance", fmt(view.get("resistance_level") or view["resistance"]), _level_sub(view, "resistance"), "c-red"),
         _card("PCR (OI)", "n/a" if view["pcr"] is None else f"{view['pcr']:.2f}", scope_txt, "c-amber"),
         _card("Max pain", fmt(view["max_pain"]), scope_txt + " · theoretical", "c-teal"),
     ]
     st.markdown(f"<div class='oc-cards'>{''.join(cards)}</div>", unsafe_allow_html=True)
     if basis == "Intraday" and not have_int:
         st.caption("Intraday build-up needs about 10 minutes of snapshots. Showing the previous-day basis until then.")
+    lv = view.get("levels") or {}
+    nxt = lambda zs: ", ".join(f"{z['price']:,.0f} ({' + '.join(z['sources'])})" for z in zs[1:])
+    if nxt(lv.get("supports", [])) or nxt(lv.get("resistances", [])):
+        st.caption(f"Next supports: {nxt(lv.get('supports', [])) or '-'}  ·  Next resistances: {nxt(lv.get('resistances', [])) or '-'}")
 
     # ---- Delta / Gamma alerts and momentum calls (always visible: they are what needs attention)
     _render_greek_alerts(state, now_ist)
