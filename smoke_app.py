@@ -7,7 +7,7 @@ import test_fib_greek as T
 src = open("trading_app_updated.py", encoding="utf-8").read()
 tree = ast.parse(src)
 want = {"_oc_index_candles", "_oc_greek_update", "_oc_fib_refresh", "_flush_notifications", "_render_greek_alerts",
-        "_render_fib_panel", "_oc_quote_gap", "_render_chain_panel", "_oc_scan_index", "render_option_chain_tab"}
+        "_render_fib_panel", "_oc_quote_gap", "_oc_apply_levels", "_level_sub", "_render_chain_panel", "_oc_scan_index", "render_option_chain_tab"}
 class FakeSt:
     def __init__(s): s.out = []
     def __getattr__(s, n):
@@ -69,3 +69,15 @@ st.out.clear()
 ns["_render_greek_alerts"](st2, now_i)
 assert any(o[0] == "dataframe" for o in st.out)
 print("greek table rendered OK")
+
+# intraday levels: attached to the view, card text built, OI wall at 4% shown only as "major"
+view = {"support": 24150.0, "resistance": 24200.0, "major_support": 23800.0, "major_resistance": None}
+spot = 24168.0
+ns["_oc_apply_levels"](Kite(), state, "NIFTY", view, spot, now.astimezone(IST))
+assert "support_zone" in view and "resistance_zone" in view and "levels" in view
+sub_s, sub_r = ns["_level_sub"](view, "support"), ns["_level_sub"](view, "resistance")
+print("support card text:", sub_s, "| resistance card text:", sub_r)
+assert "major 23,800" in sub_s and "below" in sub_s and "above" in sub_r
+bare = {"support": 24150.0, "resistance": 24200.0, "major_support": 24150.0}
+assert ns["_level_sub"](bare, "support").startswith("top PE OI within")      # no candles: falls back to the OI wall text
+print("intraday levels wiring OK")
