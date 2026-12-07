@@ -5464,6 +5464,13 @@ def _render_calls(book, state, now_ist):
         col.markdown(f"<div class='oc-box {cls}'><div class='t'>{index} research</div><div class='m'>{body}</div>{pills}</div>",
                      unsafe_allow_html=True)
 
+    for index in oc.CALL_INDICES:                           # which check blocked the scans today (telemetry)
+        g = book.gate_stats.get(index)
+        if g and g["scans"]:
+            top = sorted(g["first"].items(), key=lambda kv: -kv[1])[:4]
+            txt = " · ".join(f"{lab} {n}" for lab, n in top) or "none"
+            st.caption(f"{index} today: {g['passed']} of {g['scans']} scans passed every check. Blocked first by: {txt}")
+
     open_calls = book.open_calls()
     for sig in open_calls:
         ltp = sig.get("last_ltp") or sig["entry"]
