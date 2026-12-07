@@ -991,6 +991,7 @@ MOM_STALE_MIN = 15           # candles older than this are ignored
 MIN_ROOM_PCT = 0.25          # distance (% of spot) to the opposite OI wall needed for the move to run
 WALL_STRENGTHEN_PCT = 5.0    # the opposite wall's OI must not have grown more than this % in the last 10+ minutes
 SOFT_MIN = 2                 # of the 4 supporting checks (PCR, wall, other index, opening range) at least this many must pass
+QUALITY_WARNING_PASSES = True    # True: data-quality WARNING passes when the traded ATM contract itself is fresh and priced
 
 
 def fetch_index_candles(kite, token, now, days=5, interval=MOM_INTERVAL):
@@ -1084,10 +1085,17 @@ def research(view, chain, spot, atm, mom, peer_dir=None):
     ot = "CE" if bull else "PE"
     roc, ext = mom["roc_pct"], mom["ext_pct"]
     quality = data_quality_report(chain, QUOTE_STALE_S, atm=atm)
-    quality_ok = quality.get("status") == "VALID"
+    # Only INVALID data (under 70% of the core strikes priced) or a bad quote on the contract we would actually buy
+    # blocks a call. One stale / unpriced far strike (status WARNING) used to block every call.
+    atm_row = _opt_row(chain, ot, atm)
+    atm_age = None if atm_row is None else atm_row.get("quote_age_s")
+    atm_ok = (atm_row is not None and _is_positive_number(atm_row.get("ltp"))
+              and not (_num(atm_age) and atm_age > QUOTE_STALE_S))
+    quality_ok = quality.get("status") == "VALID" or (QUALITY_WARNING_PASSES and quality.get("status") == "WARNING" and atm_ok)
     quality_detail = (f"{quality.get('scope', '')}: {quality.get('coverage_pct', 0):.1f}% valid; "
                       f"{quality.get('stale_quotes', 0)} stale; "
-                      f"{quality.get('unknown_timestamps', 0)} timestamp unknown")
+                      f"{quality.get('unknown_timestamps', 0)} timestamp unknown"
+                      + ("" if quality.get("status") == "VALID" else f" [{quality.get('status')}; traded ATM {ot} {'ok' if atm_ok else 'BAD'}]"))
     add("Market data quality", quality_ok, quality_detail, hard=True)
     add("Index momentum", True, f"{roc:+.2f}% in the last 15 min")
     add("Trend (EMA 9 / 21)", True, f"EMA9 {'above' if bull else 'below'} EMA21 and {'rising' if bull else 'falling'}")
@@ -1168,6 +1176,7 @@ class SignalBook:
         self._pending = {}           # index -> (direction, first_seen_ts)
         self._last_call_ts = {}      # index -> ts
         self.last_research = {}      # index -> latest research() result (for the screen)
+        self.gate_stats = {}         # index -> {"day", "scans", "passed", "fails": {label: n}, "first": {label: n}} (today, in memory)
         if path and os.path.exists(path):
             try:
                 with open(path, "r", encoding="utf-8") as f:
@@ -1225,6 +1234,25 @@ class SignalBook:
                             "Net P&L per lot": float(sum(sub))})
         return pd.DataFrame(out)
 
+    def _count_gates(self, index, res, now):
+        """Telemetry: how often each check failed today, and which check failed FIRST (the one the screen shows). Only counts
+        scans inside the call window, so the pre-9:30 and post-3:00 scans do not distort it."""
+        if not in_call_window(now):
+            return
+        g = self.gate_stats.get(index)
+        if not g or g["day"] != str(now.date()):
+            g = self.gate_stats[index] = {"day": str(now.date()), "scans": 0, "passed": 0, "fails": {}, "first": {}}
+        g["scans"] += 1
+        if res["passed"]:
+            g["passed"] += 1
+            return
+        bad = [c["label"] for c in res["checks"] if not c["ok"]]
+        for lab in bad:
+            g["fails"][lab] = g["fails"].get(lab, 0) + 1
+        hard = [c["label"] for c in res["checks"] if c["hard"] and not c["ok"]]
+        first = (hard or bad or ["Supporting checks (need %d of 4)" % SOFT_MIN])[0]
+        g["first"][first] = g["first"].get(first, 0) + 1
+
     def _blocked(self, index, expiry, now):
         """Risk controls. Returns a reason string when no new call is allowed on this index right now, else None."""
         if expiry == now.date() and now.time().replace(tzinfo=None) > EXPIRY_DAY_LAST_CALL:
@@ -1252,6 +1280,7 @@ class SignalBook:
         ts = now.timestamp()
         res = research(view, chain, spot, atm, mom, peer_dir)
         self.last_research[index] = dict(res, time=f"{now:%H:%M:%S}")
+        self._count_gates(index, res, now)
         direction = res["direction"]
         if not res["passed"]:
             self._pending.pop(index, None)
